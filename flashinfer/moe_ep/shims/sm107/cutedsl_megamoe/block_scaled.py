@@ -198,12 +198,6 @@ class Sm107BlockScaledMoeConfig:
         validate_feature_config(self)
         if self.die_aware not in ("off", "on", "expert_half"):
             raise ValueError(f"unknown die_aware {self.die_aware!r}.")
-        if self.die_aware != "off" and (
-            self.kernel_variant != "genphase" or self.schedule_policy[0] != "decode"
-        ):
-            raise ValueError(
-                "die_aware requires GenPhase with schedule_policy 'decode'."
-            )
         if self.shared_expert is not None:
             if self.hidden % 128:
                 raise ValueError("shared fusion requires hidden size divisible by 128")
@@ -429,6 +423,12 @@ class Sm107BlockScaledMoeConfig:
         mode, hint = self.schedule_policy
         if mode not in ("grouped", "phase_interleave", "decode"):
             raise ValueError(f"unknown schedule mode {mode!r}.")
+        if self.die_aware != "off" and (
+            self.kernel_variant != "genphase" or mode != "decode"
+        ):
+            raise ValueError(
+                "die_aware requires GenPhase with schedule_policy 'decode'."
+            )
         if hint is not None:
             if mode == "decode":
                 if type(hint) is not int or not 0 <= hint < 65536:
@@ -681,6 +681,8 @@ class Sm107BlockScaledSymmBuffer:
         self._shared_weights: (
             tuple[TransformedBlockScaledWeights, TransformedBlockScaledWeights] | None
         ) = None
+        # die_aware "on": the streams already checked to reach every SM.
+        self._whole_device_streams: set[int] = set()
 
         self._allocate_execution_state(prepared=execution, allocate_staging=True)
 
@@ -746,7 +748,42 @@ class Sm107BlockScaledSymmBuffer:
                 )
         if prepared["topk_idx"].data_ptr() % 16:
             raise RuntimeError("routing index tensor must be 16-byte aligned.")
+        if cfg.die_aware != "off":
+            # Here, inside the collective preparation, so that a rank that
+            # cannot tell its SMs' dies, or (for "on") cannot use every SM,
+            # fails every rank before any of them launches the cross-rank kernel.
+            cls._require_die_ids(device)
+            if cfg.die_aware == "on":
+                cls._require_whole_device(torch.cuda.current_stream())
         return prepared
+
+    @staticmethod
+    def _require_whole_device(stream) -> None:
+        """die_aware "on" (n_split) needs a resident cluster on each die: its
+        decode schedule never lets a die take the other's FC1 work (the
+        scheduler's K6). A launch from a context that cannot use every SM (a
+        green context, an MPS share) could leave a die without one and stall."""
+        from .die_id import usable_sm_count
+
+        total = torch.cuda.get_device_properties(stream.device).multi_processor_count
+        usable = usable_sm_count(stream.cuda_stream)
+        if usable is not None and usable < total:
+            raise RuntimeError(
+                "die_aware='on' needs a resident cluster on each die, so the "
+                f"launching stream must be able to use every SM; it has {usable} "
+                f"of {total} (a green context or an MPS share). Use "
+                "die_aware='expert_half' or 'off' there."
+            )
+
+    @staticmethod
+    def _require_die_ids(device) -> None:
+        from .die_id import ensure_locality_domain_id
+
+        if not ensure_locality_domain_id(device):
+            raise RuntimeError(
+                "die_aware needs the die of each SM: this CuTe DSL has no "
+                "locality_domain_id and the GPU no probed SM-to-die table."
+            )
 
     def _validate_batch_invariant_scalars(self) -> None:
         if not self.config.batch_invariant:
@@ -1379,14 +1416,8 @@ class Sm107BlockScaledSymmBuffer:
             )
             if self._compiled is None:
                 if self.config.die_aware != "off":
-                    from .die_id import ensure_locality_domain_id
-
-                    if not ensure_locality_domain_id(self.device):
-                        raise RuntimeError(
-                            "die_aware needs the die of each SM: this CuTe DSL "
-                            "has no locality_domain_id and the GPU no probed "
-                            "SM-to-die table."
-                        )
+                    # established at preparation (collectively); cached since
+                    self._require_die_ids(self.device)
                 self._compiled = cute.compile(self.kernel, **kwargs)
             self._launch_key = key
             self._launch_kwargs = kwargs
@@ -1417,6 +1448,12 @@ class Sm107BlockScaledSymmBuffer:
                     else output.shape[0]
                 )
             self._launch_kwargs["shared_execution_rows"] = Int32(rows)
+        if self.config.die_aware == "on":
+            stream = torch.cuda.current_stream()
+            if stream.cuda_stream not in self._whole_device_streams:
+                # rank-local: refusing beats launching into a stall
+                self._require_whole_device(stream)
+                self._whole_device_streams.add(stream.cuda_stream)
         if self.config.reduce_topk_in_kernel:
             # red.add accumulation base: zero the output every launch.
             self.output_activation.zero_()
