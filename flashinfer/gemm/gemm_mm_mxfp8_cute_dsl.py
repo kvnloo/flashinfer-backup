@@ -140,6 +140,11 @@ def _b12x_gemm_mxfp8_runner(
     class B12xMxfp8GemmRunner(TunableRunner):
         """TunableRunner for b12x block-scaled MXFP8 dense GEMM on SM12x."""
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            _, _, _, _, _, out, _ = inputs
+            dtype = out.dtype if out is not None else out_dtype
+            return (str(dtype), enable_pdl)
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],

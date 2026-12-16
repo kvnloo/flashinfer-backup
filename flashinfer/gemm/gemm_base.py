@@ -11340,6 +11340,16 @@ def _cute_dsl_gemm_fp4_runner(
             - use_tma_store: None for sm100, True/False for sm103
         """
 
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+            )
+
         def get_valid_tactics(
             self,
             inputs: List[torch.Tensor],
@@ -11891,6 +11901,16 @@ def _b12x_gemm_fp4_runner(
         where kernel_type is always "sm120" and use_tma_store=None selects
         the store path from the output row alignment.
         """
+
+        def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
+            _, _, _, _, alpha, _, _, block_size, _, _ = inputs
+            return (
+                str(out_dtype),
+                block_size,
+                use_nvfp4,
+                enable_pdl,
+                alpha is not None,
+            )
 
         def get_valid_tactics(
             self,
