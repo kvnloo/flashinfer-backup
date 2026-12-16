@@ -64,6 +64,16 @@ _KEY_FIELDS = (
 _KEY_DEFAULTS = {"batch_invariant": False, "combine_dedup": False, "die_aware": "off"}
 
 
+def _revision(die_aware: str) -> str:
+    """The backend revision of a record. A die-aware record carries its mode
+    there too: a reader or writer without the die_aware field compares the
+    revision, so it neither takes the record for a die-blind one nor replaces
+    it; die-blind records keep the revision of the records made before."""
+    if die_aware == "off":
+        return BACKEND_REVISION
+    return f"{BACKEND_REVISION}+die_aware={die_aware}"
+
+
 def _bi_key(
     dtype,
     hidden,
@@ -348,7 +358,7 @@ def _matching_entries(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=_revision(die_aware),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
@@ -560,7 +570,7 @@ def make_record(
             per_token_scale=per_token_scale,
             combine_dtype=combine_dtype,
         ),
-        backend_revision=BACKEND_REVISION,
+        backend_revision=_revision(die_aware),
         kernel_variant=kernel_variant,
         allow_nondeterministic=allow_nondeterministic,
         apply_routing_weights_before_fc2=apply_routing_weights_before_fc2,
