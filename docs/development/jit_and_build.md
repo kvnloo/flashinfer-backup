@@ -119,6 +119,12 @@ The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
 compile closure through the same helper the export uses (`_kernel_spec_args`,
 `_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
 drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
+The fp32-state GDN MTP verify (`gdn_kernels/gdn_decode_mtp_aot.py`) ships sm90a
+only: the speculative-decoding verify forms for a contiguous state pool, per
+(H, HV, T) of the listed models and TP sizes, as the dispatcher picks them for
+B = 1..256. On that path the runtime compiles from fake tensors through
+`_mtp_kernel_spec_args`, the closure the export uses; the strided 4-D pool,
+per-token scatter and ReplaySSM paths keep compiling from the live tensors.
 
 ### Source-key coverage
 
