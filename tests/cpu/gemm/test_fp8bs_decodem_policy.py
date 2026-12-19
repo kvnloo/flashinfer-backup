@@ -37,6 +37,45 @@ def test_packaged_domain():
     assert mod._auto_refusal(13, 2625, 6144) == "shape_alignment"
 
 
+def test_sm_count_auto_policy():
+    for n, k in PAIRS:
+        for m in (1, 2, 7, 8, 16, 24):
+            assert mod._auto_refusal(m, n, k, sm_count=132) is None
+            assert mod._auto_refusal(m, n, k, sm_count=114) is None
+            for low_sm in (113, 78):
+                if (n, k) == (8192, 1536) and m in (1, 8):
+                    assert mod._auto_refusal(m, n, k, sm_count=low_sm) is None
+                else:
+                    assert mod._auto_refusal(m, n, k, sm_count=low_sm) == "sm_count"
+
+
+def test_sm_count_auto_refusal_and_explicit_specialized(monkeypatch):
+    x = SimpleNamespace(shape=(8, 7168), device=0, is_cuda=True)
+    w = SimpleNamespace(shape=(2048, 7168))
+    ws, out = object(), object()
+    native = Mock(spec_set=["try_run"])
+    native.try_run.return_value = True
+    monkeypatch.setattr(mod, "_get_module", lambda: native)
+    monkeypatch.setattr(mod, "_eligibility", lambda *args: (True, "ok"))
+    monkeypatch.setattr(mod, "get_device_sm_count", lambda device: 78)
+    monkeypatch.setattr(mod.torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(mod.torch, "Tensor", SimpleNamespace)
+    monkeypatch.setattr(
+        mod,
+        "_stats",
+        {
+            "jit_build": "built",
+            "fallback_reasons": {},
+            "backend_dispatches": {"specialized": 0, "deepgemm": 0},
+        },
+    )
+
+    assert mod._fp8bs_decodem_try_dispatch(x, w, None, ws, out, "auto") is None
+    assert mod._stats["fallback_reasons"] == {"auto: sm_count": 1}
+    assert mod._fp8bs_decodem_try_dispatch(x, w, None, ws, out, "specialized") is out
+    assert mod._stats["backend_dispatches"] == {"specialized": 1, "deepgemm": 0}
+
+
 @pytest.fixture
 def manifest(monkeypatch, tmp_path):
     table = deepcopy(mod._dispatch_table())

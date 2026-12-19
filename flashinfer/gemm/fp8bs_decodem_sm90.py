@@ -42,6 +42,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import torch
 
+from ..utils import get_device_sm_count
+
 logger = logging.getLogger(__name__)
 
 SPECIALIZED_KERNEL_DISABLE_ENV = "FLASHINFER_SPECIALIZED_KERNEL_DISABLE"
@@ -145,7 +147,9 @@ def _dispatch_table() -> Optional[Dict[str, Any]]:
         return None
 
 
-def _auto_refusal(m: int, n: int, k: int) -> Optional[str]:
+def _auto_refusal(
+    m: int, n: int, k: int, sm_count: Optional[int] = None
+) -> Optional[str]:
     table = _dispatch_table()
     if table is None:
         return "no_dispatch_table"
@@ -158,6 +162,12 @@ def _auto_refusal(m: int, n: int, k: int) -> Optional[str]:
         return "shape_alignment"
     if [n, k] not in op["measured_nk_classes"]:
         return "unmeasured_nk"
+    if sm_count is not None and sm_count < 114:
+        # Cluster split-K configs in this manifest target 114-SM H100/H800 PCIe
+        # and 132-SM H100/H200 SXM and fragment waves on 78-SM H20; keep only
+        # the non-cluster MWG decode points (M in {1, 8} for [8192, 1536]).
+        if not ([n, k] == [8192, 1536] and m in (1, 8)):
+            return "sm_count"
     return None
 
 
@@ -272,7 +282,14 @@ def _fp8bs_decodem_try_dispatch(
     backend never falls back."""
     eligible, reason = _eligibility(input, weight, input_scale, weight_scale, out)
     if eligible and requested == "auto":
-        refusal = _auto_refusal(input.shape[0], weight.shape[0], input.shape[1])
+        sm_count = (
+            get_device_sm_count(input.device)
+            if isinstance(input, torch.Tensor) and input.is_cuda
+            else None
+        )
+        refusal = _auto_refusal(
+            input.shape[0], weight.shape[0], input.shape[1], sm_count
+        )
         if refusal is not None:
             eligible, reason = False, refusal
     if not eligible:

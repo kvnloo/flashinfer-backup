@@ -114,6 +114,9 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     int64_t shape_k = input.size(1);
     int64_t shape_n = weight.size(0);
 
+    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
+    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
+    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
     TVM_FFI_ICHECK(shape_k == weight.size(1)) << "K dimension mismatch";
     TVM_FFI_ICHECK(shape_k % 16 == 0) << "N must be a multiple of 16, (K=" << shape_k << ")";
     TVM_FFI_ICHECK(shape_n % 16 == 0) << "N must be a multiple of 16, (N=" << shape_n << ")";
@@ -126,7 +129,6 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
     TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
     if (shape_m == 0 || shape_n == 0) return;
-    TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
     if (shape_k == 0) {
       cudaMemsetAsync(
           output_ptr, 0,
@@ -134,9 +136,6 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
           stream);
       return;
     }
-
-    TVM_FFI_ICHECK(input_ptr != nullptr) << "input is null";
-    TVM_FFI_ICHECK(weight_ptr != nullptr) << "weight is null";
 
     // Validate scale requirements
     if (input_is_fp8) {

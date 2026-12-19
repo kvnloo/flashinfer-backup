@@ -648,7 +648,7 @@ def test_dense_fp8_deepgemm_narrow_n_swapab(m, n):
 
 @requires_sm90
 def test_dense_fp8_zero_dimensions():
-    """Zero M/N/K should return zero workspace and avoid TMA crashes on fresh runners."""
+    """Zero M/N/K return zero workspace and preserve stock null-pointer checks."""
     runner = gemm_base.get_fp8_blockscale_gemm_runner_sm90()
     for dims in [(0, 128, 128), (16, 0, 128), (16, 128, 0)]:
         assert runner.get_workspace_size_for_dtypes(*dims, False, True) == 0
@@ -658,16 +658,16 @@ def test_dense_fp8_zero_dimensions():
     w = torch.empty(128, 0, device="cuda", dtype=torch.float8_e4m3fn)
     ws = torch.empty(1, 0, device="cuda", dtype=torch.float32)
     out = torch.full((4, 128), 7.0, device="cuda", dtype=torch.bfloat16)
-    fp8_blockscale_gemm_sm90(x, w, None, ws, out=out, backend="deepgemm")
-    assert torch.equal(out, torch.zeros_like(out))
-    out_zero_n = fp8_blockscale_gemm_sm90(
-        torch.randn(4, 128, device="cuda", dtype=torch.bfloat16),
-        torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
-        None,
-        torch.empty(0, 1, device="cuda", dtype=torch.float32),
-        backend="deepgemm",
-    )
-    assert out_zero_n.shape == (4, 0)
+    with pytest.raises(RuntimeError, match="input is null"):
+        fp8_blockscale_gemm_sm90(x, w, None, ws, out=out, backend="deepgemm")
+    with pytest.raises(RuntimeError, match="weight is null"):
+        fp8_blockscale_gemm_sm90(
+            torch.randn(4, 128, device="cuda", dtype=torch.bfloat16),
+            torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
+            None,
+            torch.empty(0, 1, device="cuda", dtype=torch.float32),
+            backend="deepgemm",
+        )
 
 
 if __name__ == "__main__":
