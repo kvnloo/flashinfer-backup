@@ -411,8 +411,8 @@ def test_n_zero_stays_on_stock_contract():
     with pytest.raises(NotImplementedError, match="n_zero"):
         fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="specialized")
     for backend in ("auto", "deepgemm"):
-        with pytest.raises(RuntimeError, match=r"(?i)weight.*null"):
-            fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
+        out = fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
+        assert out.shape == (4, 0) and out.dtype == torch.bfloat16
     st = _fp8bs_decodem_stats()
     assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 2}
     assert st["fallback_reasons"] == {"specialized: n_zero": 1, "auto: n_zero": 1}
@@ -420,24 +420,23 @@ def test_n_zero_stays_on_stock_contract():
 
 @requires_sm90
 def test_k_zero_stays_on_stock_contract():
-    # the stock route rejects K == 0 (null input); the specialized backend
-    # must not serve it either (several routes would leave `out` unwritten)
     M, N, K = 4, 2048, 0
     x = torch.zeros((M, K), device="cuda", dtype=torch.bfloat16)
     wq = torch.zeros((N, K), device="cuda", dtype=torch.float8_e4m3fn)
     ws = torch.zeros(((N + G - 1) // G, 0), device="cuda", dtype=torch.float32)
-    out = torch.empty((M, N), device="cuda", dtype=torch.bfloat16)
+    out = torch.full((M, N), 7.0, device="cuda", dtype=torch.bfloat16)
     ok, reason = _eligibility(x, wq, None, ws, out)
     assert not ok and reason == "k_zero"
-    # auto routes around the refusal onto the stock path, which rejects
-    # K == 0 itself; explicit "deepgemm" goes there directly
+    _reset_fp8bs_decodem_stats()
     for backend in ("auto", "deepgemm"):
-        with pytest.raises(RuntimeError, match="input is null"):
-            fp8_blockscale_gemm_sm90(x, wq, None, ws, backend=backend)
-    # explicit "specialized" never falls back: it raises with the
-    # eligibility reason instead of reaching the stock route
+        out.fill_(7.0)
+        res = fp8_blockscale_gemm_sm90(x, wq, None, ws, out=out, backend=backend)
+        assert res is out and torch.equal(res, torch.zeros_like(out))
     with pytest.raises(NotImplementedError, match="k_zero"):
-        fp8_blockscale_gemm_sm90(x, wq, None, ws, backend="specialized")
+        fp8_blockscale_gemm_sm90(x, wq, None, ws, out=out, backend="specialized")
+    st = _fp8bs_decodem_stats()
+    assert st["backend_dispatches"] == {"specialized": 0, "deepgemm": 2}
+    assert st["fallback_reasons"] == {"auto: k_zero": 1, "specialized: k_zero": 1}
 
 
 @requires_sm90

@@ -50,7 +50,7 @@ def test_sm_count_auto_policy():
 
 
 def test_sm_count_auto_refusal_and_explicit_specialized(monkeypatch):
-    x = SimpleNamespace(shape=(8, 7168), device=0, is_cuda=True)
+    x = SimpleNamespace(shape=(8, 7168), device=0)
     w = SimpleNamespace(shape=(2048, 7168))
     ws, out = object(), object()
     native = Mock(spec_set=["try_run"])
@@ -59,7 +59,6 @@ def test_sm_count_auto_refusal_and_explicit_specialized(monkeypatch):
     monkeypatch.setattr(mod, "_eligibility", lambda *args: (True, "ok"))
     monkeypatch.setattr(mod, "get_device_sm_count", lambda device: 78)
     monkeypatch.setattr(mod.torch.cuda, "device", lambda device: nullcontext())
-    monkeypatch.setattr(mod.torch, "Tensor", SimpleNamespace)
     monkeypatch.setattr(
         mod,
         "_stats",
@@ -131,6 +130,7 @@ def test_native_stream_decision(monkeypatch, backend):
     native.try_run.side_effect = [True, False, RuntimeError("occupancy failed"), True]
     monkeypatch.setattr(mod, "_get_module", lambda: native)
     monkeypatch.setattr(mod, "_eligibility", lambda *args: (True, "ok"))
+    monkeypatch.setattr(mod, "get_device_sm_count", lambda device: 132)
     monkeypatch.setattr(mod.torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(
         mod,
@@ -173,6 +173,7 @@ def test_previous_prebuilt_module_falls_back_without_launch(monkeypatch, backend
         mod, "_get_module", Mock(side_effect=[previous, current, current])
     )
     monkeypatch.setattr(mod, "_eligibility", lambda *args: (True, "ok"))
+    monkeypatch.setattr(mod, "get_device_sm_count", lambda device: 132)
     monkeypatch.setattr(mod.torch.cuda, "device", lambda device: nullcontext())
     monkeypatch.setattr(
         mod,

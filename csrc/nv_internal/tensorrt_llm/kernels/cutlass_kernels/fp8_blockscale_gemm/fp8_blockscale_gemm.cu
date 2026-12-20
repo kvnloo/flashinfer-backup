@@ -282,18 +282,19 @@ size_t CutlassFp8BlockScaleGemmRunner<ElementA, ElementB, ElementD>::getWorkspac
 
   size_t total_workspace_size = 0;
   if constexpr (internal_quantize_a) {
-    // fp8_mat_a
-    total_workspace_size += max_shape_m_4_align_ * shape_k * sizeof(__nv_fp8_e4m3);
-    // scales_a
-    total_workspace_size += max_shape_m_32_align_padded_ * div_up(shape_k, 128) * sizeof(float);
+    // Match gemm()'s 128B-aligned offsets while keeping moeGemm()'s padded scale rows.
+    int64_t const act_scale_rows = std::max(max_shape_m_4_align_, max_shape_m_32_align_padded_);
+    total_workspace_size +=
+        getFP8DataSize(static_cast<int>(max_shape_m_4_align_), static_cast<int>(shape_k), true);
+    total_workspace_size +=
+        getActScaleSize(static_cast<int>(act_scale_rows), static_cast<int>(shape_k));
   }
 
   if constexpr (internal_quantize_b) {
-    // fp8_mat_b
-    total_workspace_size += num_problems * shape_n * shape_k * sizeof(__nv_fp8_e4m3);
-    // scales_b
     total_workspace_size +=
-        num_problems * div_up(shape_k, 128) * div_up(shape_n, 128) * sizeof(float);
+        num_problems * getFP8DataSize(static_cast<int>(shape_n), static_cast<int>(shape_k), false);
+    total_workspace_size +=
+        num_problems * getWeightScaleSize(static_cast<int>(shape_n), static_cast<int>(shape_k));
   }
 
   return total_workspace_size;

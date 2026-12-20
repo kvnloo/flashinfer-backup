@@ -163,9 +163,7 @@ def _auto_refusal(
     if [n, k] not in op["measured_nk_classes"]:
         return "unmeasured_nk"
     if sm_count is not None and sm_count < 114:
-        # Cluster split-K configs in this manifest target 114-SM H100/H800 PCIe
-        # and 132-SM H100/H200 SXM and fragment waves on 78-SM H20; keep only
-        # the non-cluster MWG decode points (M in {1, 8} for [8192, 1536]).
+        # Split-K clusters underfill H20. Keep the measured MWG cases.
         if not ([n, k] == [8192, 1536] and m in (1, 8)):
             return "sm_count"
     return None
@@ -193,11 +191,10 @@ def _eligibility(
     M, K = input.shape
     N = weight.shape[0]
     if K == 0:
-        # the stock route owns the K==0 contract (it rejects null inputs)
+        # the stock route owns K==0 (zeros the output)
         return False, "k_zero"
     if N == 0:
-        # a zero-width grid is not launchable; the stock route owns the
-        # N==0 contract too (it rejects a null weight pointer)
+        # a zero-width grid is not launchable; the stock route owns N==0 (empty output)
         return False, "n_zero"
     if weight_scale is None or weight_scale.shape != (
         (N + 127) // 128,
@@ -282,11 +279,7 @@ def _fp8bs_decodem_try_dispatch(
     backend never falls back."""
     eligible, reason = _eligibility(input, weight, input_scale, weight_scale, out)
     if eligible and requested == "auto":
-        sm_count = (
-            get_device_sm_count(input.device)
-            if isinstance(input, torch.Tensor) and input.is_cuda
-            else None
-        )
+        sm_count = get_device_sm_count(input.device)
         refusal = _auto_refusal(
             input.shape[0], weight.shape[0], input.shape[1], sm_count
         )

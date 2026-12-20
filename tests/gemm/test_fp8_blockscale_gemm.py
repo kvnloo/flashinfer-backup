@@ -441,6 +441,21 @@ requires_sm90 = pytest.mark.skipif(
 )
 
 
+def _fp8_blockscale_ref(
+    x: torch.Tensor, w: torch.Tensor, ws: torch.Tensor
+) -> torch.Tensor:
+    m, k = x.shape
+    n = w.shape[0]
+    groups = x.float().view(m, -1, 128)
+    inv = 448.0 / groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
+    xq = (groups * inv).clamp(-448, 448).to(torch.float8_e4m3fn)
+    xdq = (xq.float() / inv).view(m, k)
+    wdq = w.float().view(n, -1, 128) * ws.repeat_interleave(128, dim=0)[:n].unsqueeze(
+        -1
+    )
+    return xdq @ wdq.view(n, k).T
+
+
 @requires_sm90
 @pytest.mark.parametrize("backend", ["deepgemm", "specialized", "auto"])
 @pytest.mark.parametrize("m", [1, 8, 16, 24, 32, 48, 63, 64])
@@ -461,14 +476,7 @@ def test_dense_fp8_dispatch_boundaries(m, backend):
         if backend == "specialized" and "stream_cluster_capacity" in str(exc):
             pytest.skip(str(exc))
         raise
-    # Include the per-group FP8 rounding in the reference, with different
-    # weight scales on either side of each pair of 64-column tiles.
-    groups = x.float().view(m, -1, 128)
-    inv = 448.0 / groups.abs().amax(dim=-1, keepdim=True).clamp_min(1e-10)
-    xq = (groups * inv).clamp(-448, 448).to(torch.float8_e4m3fn)
-    xdq = (xq.float() / inv).view(m, k)
-    wdq = w.float().view(n, -1, 128) * ws.repeat_interleave(128, dim=0).unsqueeze(-1)
-    ref = xdq @ wdq.view(n, k).T
+    ref = _fp8_blockscale_ref(x, w, ws)
     assert (out.float() - ref).norm() <= 0.03 * ref.norm()
 
 
@@ -479,7 +487,6 @@ def test_dense_fp8_workspace_by_dtype(monkeypatch):
     n = k = 7168
     small = size(16, n, k, False, True)
     assert small == size(13, n, k, False, True) == 16 * (k + k // 128 * 4)
-    assert 0 < small < 256 * 1024
     assert size(16, n, k, True, True) == 0
     both = runner.get_workspace_size(16, n, k)
     assert both == size(16, n, k, False, False)
@@ -499,7 +506,7 @@ def test_dense_fp8_workspace_by_dtype(monkeypatch):
     )
     monkeypatch.setattr(
         gemm_base,
-        "_get_stream_cache_buf",
+        "_get_fp8_blockscale_sm90_workspace",
         lambda *args: pytest.fail("FP8 × FP8 requested scratch"),
     )
     x = torch.ones(16, 256, device="cuda").to(torch.float8_e4m3fn)
@@ -540,6 +547,94 @@ def test_dense_fp8_graph_replay_after_workspace_growth(backend):
             out.zero_()
             graph.replay()
             assert torch.equal(out, torch.full_like(out, k * value * scale))
+
+
+@requires_sm90
+def test_dense_fp8_concurrent_two_graph_replay():
+    m, n, k = 128, 2048, 2048
+    capture_stream = torch.cuda.Stream()
+    stream_a = torch.cuda.Stream()
+    stream_b = torch.cuda.Stream()
+
+    w = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    x1 = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
+    ws1 = torch.ones(n // 128, k // 128, device="cuda")
+    out1 = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+
+    x2 = torch.full((m, k), -2.0, device="cuda", dtype=torch.bfloat16)
+    ws2 = torch.full((n // 128, k // 128), 0.5, device="cuda")
+    out2 = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
+
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(capture_stream):
+        fp8_blockscale_gemm_sm90(x1, w, None, ws1, out=out1, backend="deepgemm")
+    capture_stream.synchronize()
+    gemm_base._get_fp8_blockscale_sm90_eager_ws().clear()
+
+    graph1 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph1, stream=capture_stream):
+        fp8_blockscale_gemm_sm90(x1, w, None, ws1, out=out1, backend="deepgemm")
+
+    graph2 = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph2, stream=capture_stream):
+        fp8_blockscale_gemm_sm90(x2, w, None, ws2, out=out2, backend="deepgemm")
+    capture_stream.synchronize()
+    assert len(gemm_base._get_fp8_blockscale_sm90_eager_ws()) == 0
+
+    for step in range(8):
+        v1, s1 = (1.0 if step % 2 == 0 else -1.0), 0.5
+        v2, s2 = (-2.0 if step % 2 == 0 else 2.0), 0.25
+        x1.fill_(v1)
+        ws1.fill_(s1)
+        out1.zero_()
+        x2.fill_(v2)
+        ws2.fill_(s2)
+        out2.zero_()
+        torch.cuda.synchronize()
+
+        with torch.cuda.stream(stream_a):
+            graph1.replay()
+        with torch.cuda.stream(stream_b):
+            graph2.replay()
+        stream_a.synchronize()
+        stream_b.synchronize()
+
+        assert torch.equal(out1, torch.full_like(out1, k * v1 * s1))
+        assert torch.equal(out2, torch.full_like(out2, k * v2 * s2))
+
+
+@requires_sm90
+def test_dense_fp8_eager_workspace_bounded_retention():
+    n, k = 128, 7168
+    stream = torch.cuda.Stream()
+    w = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    ws = torch.ones(n // 128, k // 128, device="cuda")
+
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        x0 = torch.ones(64, k, device="cuda", dtype=torch.bfloat16)
+        fp8_blockscale_gemm_sm90(x0, w, None, ws, backend="deepgemm")
+        del x0
+    stream.synchronize()
+    gemm_base._get_fp8_blockscale_sm90_eager_ws().clear()
+    torch.cuda.empty_cache()
+
+    baseline_allocated = torch.cuda.memory_allocated()
+    retired_before = len(flashinfer.utils._cache_buf_retired)
+    max_m = 4096
+    with torch.cuda.stream(stream):
+        for m in range(64, max_m + 1, 64):
+            x = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
+            out = fp8_blockscale_gemm_sm90(x, w, None, ws, backend="deepgemm")
+            del x, out
+    stream.synchronize()
+
+    runner = gemm_base.get_fp8_blockscale_gemm_runner_sm90()
+    final_ws = runner.get_workspace_size_for_dtypes(max_m, n, k, False, True)
+    retained = torch.cuda.memory_allocated() - baseline_allocated
+    assert len(flashinfer.utils._cache_buf_retired) == retired_before
+    assert retained <= final_ws + 4 * 1024 * 1024
+    gemm_base._get_fp8_blockscale_sm90_eager_ws().clear()
 
 
 @requires_sm90
@@ -587,7 +682,6 @@ def test_dense_fp8_quantize_1x128(m, k, offset, dtype):
 
 @requires_sm90
 def test_dense_fp8_quantize_1x128_nan_inf_and_4b_scales():
-    """Vectorized BF16 quantizer must ignore NaN in amax just like scalar fmaxf and allow 4B scales."""
     runner = gemm_base.get_fp8_blockscale_gemm_runner_sm90()
     m, k = 4, 256
     base = torch.linspace(-1.0, 1.0, m * k, device="cuda", dtype=torch.bfloat16).view(
@@ -598,7 +692,6 @@ def test_dense_fp8_quantize_1x128_nan_inf_and_4b_scales():
     base[1, 17] = float("inf")
     base[2, :128] = float("nan")
 
-    # Compare aligned (vec) against 1-elem offset (scalar fallback) and 4B-aligned scales view.
     q_vec = torch.empty(m, k, device="cuda", dtype=torch.float8_e4m3fn)
     s_buf = torch.full((2 * 4 + 1,), -1.0, device="cuda", dtype=torch.float32)
     s_vec = s_buf[1:].view(2, 4)
@@ -611,10 +704,10 @@ def test_dense_fp8_quantize_1x128_nan_inf_and_4b_scales():
         .view(torch.float8_e4m3fn)
         .view(m, k)
     )
-    s_sca = torch.full((2, 4), -1.0, device="cuda", dtype=torch.float32)
-    runner.fp8_quantize_1x128(x_off, q_off, s_sca, False)
+    scalar_scales = torch.full((2, 4), -1.0, device="cuda", dtype=torch.float32)
+    runner.fp8_quantize_1x128(x_off, q_off, scalar_scales, False)
 
-    torch.testing.assert_close(s_vec, s_sca, rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(s_vec, scalar_scales, rtol=0, atol=0, equal_nan=True)
     finite_mask = torch.isfinite(base)
     assert torch.equal(
         q_vec.view(torch.uint8)[finite_mask], q_off.view(torch.uint8)[finite_mask]
@@ -625,7 +718,6 @@ def test_dense_fp8_quantize_1x128_nan_inf_and_4b_scales():
 @pytest.mark.parametrize("n", [64, 128, 192])
 @pytest.mark.parametrize("m", [1, 16, 32])
 def test_dense_fp8_deepgemm_narrow_n_swapab(m, n):
-    """Exercise BLOCK_M=64 SwapAB dense GEMM including odd N % 128 == 64 scale indexing."""
     k = 256
     torch.manual_seed(n * 100 + m)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.25
@@ -636,38 +728,48 @@ def test_dense_fp8_deepgemm_narrow_n_swapab(m, n):
         torch.rand((n + 127) // 128, k // 128, device="cuda", dtype=torch.float32)
         + 0.25
     )
+    if ws.shape[0] > 1:
+        ws[-1] *= 2.0
     out = fp8_blockscale_gemm_sm90(x, w, None, ws, backend="deepgemm")
-    w_deq = (
-        w.float()
-        * ws.repeat_interleave(128, dim=0)[:n].repeat_interleave(128, dim=1)[:, :k]
+    ref = _fp8_blockscale_ref(x, w, ws)
+    assert (out.float() - ref).norm() <= 0.02 * ref.norm()
+    assert (out[:, -64:].float() - ref[:, -64:]).norm() <= 0.02 * ref[:, -64:].norm()
+    # Exact check that the trailing 128-row scale block (ws[-1]) is indexed cleanly.
+    x_exact = torch.ones(m, k, device="cuda", dtype=torch.bfloat16)
+    w_exact = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    ws_exact = torch.ones((n + 127) // 128, k // 128, device="cuda")
+    if ws_exact.shape[0] > 1:
+        ws_exact[-1] = 2.0
+    out_exact = fp8_blockscale_gemm_sm90(
+        x_exact, w_exact, None, ws_exact, backend="deepgemm"
     )
-    ref = (x.float() @ w_deq.T).to(torch.bfloat16)
-    cos = F.cosine_similarity(out.float().flatten(), ref.float().flatten(), dim=0)
-    assert cos > 0.995, f"cos={cos.item()} for m={m}, n={n}"
+    expected_cols = (ws_exact.repeat_interleave(128, dim=0)[:n].sum(dim=1) * 128).to(
+        torch.bfloat16
+    )
+    assert torch.equal(out_exact, expected_cols.unsqueeze(0).expand(m, n))
 
 
 @requires_sm90
 def test_dense_fp8_zero_dimensions():
-    """Zero M/N/K return zero workspace and cleanly fast-return without TMA crashes."""
     runner = gemm_base.get_fp8_blockscale_gemm_runner_sm90()
     for dims in [(0, 128, 128), (16, 0, 128), (16, 128, 0)]:
         assert runner.get_workspace_size_for_dtypes(*dims, False, True) == 0
         assert runner.get_workspace_size_for_dtypes(*dims, False, False) == 0
         assert runner.get_workspace_size_for_dtypes(*dims, True, True) == 0
 
-    # K == 0: zero output without clobbering padding columns on strided slices.
-    backing = torch.full((4, 128), 7.0, device="cuda", dtype=torch.bfloat16)
-    out_strided = backing[:, :64]
-    x = torch.randn(4, 0, device="cuda", dtype=torch.bfloat16)
-    w = torch.empty(64, 0, device="cuda", dtype=torch.float8_e4m3fn)
-    ws = torch.empty(1, 0, device="cuda", dtype=torch.float32)
-    fp8_blockscale_gemm_sm90(x, w, None, ws, out=out_strided, backend="deepgemm")
-    assert torch.equal(out_strided, torch.zeros_like(out_strided))
-    assert torch.equal(
-        backing[:, 64:], torch.full((4, 64), 7.0, device="cuda", dtype=torch.bfloat16)
-    )
+    # K == 0: zero output without clobbering padding columns on strided slices (BF16 and FP16).
+    for out_dtype in (torch.bfloat16, torch.float16):
+        backing = torch.full((4, 128), 7.0, device="cuda", dtype=out_dtype)
+        out_strided = backing[:, :64]
+        x = torch.randn(4, 0, device="cuda", dtype=torch.bfloat16)
+        w = torch.empty(64, 0, device="cuda", dtype=torch.float8_e4m3fn)
+        ws = torch.empty(1, 0, device="cuda", dtype=torch.float32)
+        fp8_blockscale_gemm_sm90(x, w, None, ws, out=out_strided, backend="deepgemm")
+        assert torch.equal(out_strided, torch.zeros_like(out_strided))
+        assert torch.equal(
+            backing[:, 64:], torch.full((4, 64), 7.0, device="cuda", dtype=out_dtype)
+        )
 
-    # N == 0: returns empty (4, 0) output.
     out_n0 = fp8_blockscale_gemm_sm90(
         torch.randn(4, 128, device="cuda", dtype=torch.bfloat16),
         torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
@@ -677,7 +779,6 @@ def test_dense_fp8_zero_dimensions():
     )
     assert out_n0.shape == (4, 0)
 
-    # M == 0: returns empty (0, 128) output.
     out_m0 = fp8_blockscale_gemm_sm90(
         torch.empty(0, 128, device="cuda", dtype=torch.bfloat16),
         torch.empty(128, 128, device="cuda", dtype=torch.float8_e4m3fn),
@@ -686,6 +787,47 @@ def test_dense_fp8_zero_dimensions():
         backend="deepgemm",
     )
     assert out_m0.shape == (0, 128)
+
+
+@requires_sm90
+def test_dense_fp8_concurrent_same_stream_threads():
+    """Concurrent host threads submitting to one CUDA stream keep isolated scratch."""
+    import threading
+
+    m, n, k = 32, 256, 512
+    stream = torch.cuda.Stream()
+    w = torch.ones(n, k, device="cuda").to(torch.float8_e4m3fn)
+    ws = torch.ones(n // 128, k // 128, device="cuda")
+    x_a = torch.full((m, k), 1.0, device="cuda", dtype=torch.bfloat16)
+    x_b = torch.full((m, k), -2.0, device="cuda", dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    # Warm up JIT module before spawning worker threads.
+    fp8_blockscale_gemm_sm90(x_a, w, None, ws, backend="deepgemm")
+    torch.cuda.synchronize()
+
+    errors = []
+    barrier = threading.Barrier(2)
+
+    def worker(x, expected):
+        try:
+            barrier.wait()
+            with torch.cuda.stream(stream):
+                for _ in range(16):
+                    out = fp8_blockscale_gemm_sm90(x, w, None, ws, backend="deepgemm")
+                    stream.synchronize()
+                    assert torch.equal(out, torch.full_like(out, expected))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(x_a, float(k))),
+        threading.Thread(target=worker, args=(x_b, float(-2 * k))),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, f"concurrent thread failures: {errors}"
 
 
 if __name__ == "__main__":

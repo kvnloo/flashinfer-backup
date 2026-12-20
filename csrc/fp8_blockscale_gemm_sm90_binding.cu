@@ -63,10 +63,10 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
         runGemm(input, weight, output, scales_a, scales_b);
       });
     } else if (name == "fp8_quantize_1x128") {
-      return Function::FromTyped([this](TensorView input, TensorView outValueE4M3,
-                                        TensorView outScaleFP8SF, bool use_ue8m0) {
-        fp8_quantize_1x128(input, outValueE4M3, outScaleFP8SF, use_ue8m0);
-      });
+      return Function::FromTyped(
+          [this](TensorView input, TensorView output, TensorView scales, bool use_ue8m0) {
+            fp8_quantize_1x128(input, output, scales, use_ue8m0);
+          });
     } else if (name == "get_workspace_size") {
       return Function::FromTyped(
           [this](int64_t shape_m, int64_t shape_n, int64_t shape_k) -> int64_t {
@@ -104,6 +104,14 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
 
   void runGemm(const TensorView& input, const TensorView& weight, const TensorView& output,
                const Optional<TensorView>& scales_a, const Optional<TensorView>& scales_b) {
+    CHECK_CUDA(input);
+    CHECK_DEVICE(weight, input);
+    CHECK_DEVICE(output, input);
+    CHECK_DIM(2, input);
+    CHECK_DIM(2, weight);
+    CHECK_DIM(2, output);
+
+    ffi::CUDADeviceGuard device_guard(input.device().device_id);
     auto stream = get_stream(input.device());
 
     auto input_ptr = input.data_ptr();
@@ -115,24 +123,28 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     int64_t shape_n = weight.size(0);
 
     TVM_FFI_ICHECK(shape_k == weight.size(1)) << "K dimension mismatch";
+    TVM_FFI_ICHECK(output.size(0) == shape_m && output.size(1) == shape_n)
+        << "output shape mismatch";
     TVM_FFI_ICHECK(shape_k % 16 == 0) << "K must be a multiple of 16, (K=" << shape_k << ")";
     TVM_FFI_ICHECK(shape_n % 16 == 0) << "N must be a multiple of 16, (N=" << shape_n << ")";
 
-    // Determine dtypes for runner selection
     bool input_is_fp8 = is_fp8_e4m3fn(input.dtype());
     bool weight_is_fp8 = is_fp8_e4m3fn(weight.dtype());
-
-    // Select appropriate runner before zero-dim fast returns to validate dtypes.
     auto* runner = selectRunner(input_is_fp8, weight_is_fp8);
     TVM_FFI_ICHECK(runner != nullptr) << "Unsupported dtype combination";
     if (shape_m == 0 || shape_n == 0) return;
     TVM_FFI_ICHECK(output_ptr != nullptr) << "output is null";
     if (shape_k == 0) {
-      TVM_FFI_ICHECK(output.stride(1) == 1 && output.stride(0) >= shape_n)
+      auto const out_dtype = encode_dlpack_dtype(output.dtype());
+      TVM_FFI_ICHECK(out_dtype == bfloat16_code || out_dtype == float16_code)
+          << "output must be bfloat16 or float16";
+      TVM_FFI_ICHECK(output.stride(1) == 1 && (shape_m == 1 || output.stride(0) >= shape_n))
           << "output must be row-major contiguous along N";
-      size_t const row_bytes = static_cast<size_t>(shape_n) * sizeof(__nv_bfloat16);
-      size_t const pitch_bytes = static_cast<size_t>(output.stride(0)) * sizeof(__nv_bfloat16);
-      cudaError_t err = cudaMemset2DAsync(output_ptr, pitch_bytes, 0, row_bytes,
+      auto* output_bytes = static_cast<char*>(output_ptr) + output.byte_offset();
+      size_t const row_bytes = static_cast<size_t>(shape_n) * sizeof(uint16_t);
+      size_t const pitch_bytes =
+          shape_m == 1 ? row_bytes : static_cast<size_t>(output.stride(0)) * sizeof(uint16_t);
+      cudaError_t err = cudaMemset2DAsync(output_bytes, pitch_bytes, 0, row_bytes,
                                           static_cast<size_t>(shape_m), stream);
       TVM_FFI_ICHECK(err == cudaSuccess) << "cudaMemset2DAsync failed: " << cudaGetErrorString(err);
       return;
@@ -145,11 +157,13 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     if (input_is_fp8) {
       TVM_FFI_ICHECK(scales_a.has_value() && scales_a.value().data_ptr() != nullptr)
           << "scales_a is required for FP8 input";
+      CHECK_DEVICE(scales_a.value(), input);
     }
 
     if (weight_is_fp8) {
       TVM_FFI_ICHECK(scales_b.has_value() && scales_b.value().data_ptr() != nullptr)
           << "scales_b is required for FP8 weight";
+      CHECK_DEVICE(scales_b.value(), input);
       // Validate scale shape: should be (N, K/128) for per-token or (N/128, K/128) for per-block
       int64_t expected_scale_k = (shape_k + 127) / 128;
       int64_t scale_dim0 = scales_b.value().size(0);
@@ -197,60 +211,64 @@ class Fp8BlockScaleGemmRunner : public tvm::ffi::ModuleObj {
     }
   }
 
-  void fp8_quantize_1x128(const TensorView input, TensorView valueE4M3, TensorView scaleFP8SF,
+  void fp8_quantize_1x128(const TensorView input, TensorView output, TensorView scales,
                           bool use_ue8m0) {
-    auto data_shape = input.sizes();
-    TVM_FFI_ICHECK_EQ(data_shape.size(), 2) << "input should be 2D tensor.";
-    TVM_FFI_ICHECK_EQ(valueE4M3.ndim(), 2) << "valueE4M3 should be 2D tensor.";
-    TVM_FFI_ICHECK_EQ(scaleFP8SF.ndim(), 2) << "scaleFP8SF should be 2D tensor.";
-    TVM_FFI_ICHECK(input.IsContiguous()) << "input must be contiguous";
-    TVM_FFI_ICHECK(valueE4M3.IsContiguous()) << "valueE4M3 must be contiguous";
-    TVM_FFI_ICHECK(scaleFP8SF.IsContiguous()) << "scaleFP8SF must be contiguous";
-    TVM_FFI_ICHECK(input.device().device_type == kDLCUDA &&
-                   valueE4M3.device().device_type == kDLCUDA &&
-                   scaleFP8SF.device().device_type == kDLCUDA &&
-                   input.device().device_id == valueE4M3.device().device_id &&
-                   input.device().device_id == scaleFP8SF.device().device_id)
-        << "All tensors must reside on the same CUDA device";
+    TVM_FFI_ICHECK(!use_ue8m0) << "use_ue8m0 is not supported by fp8_quantize_1x128";
+    CHECK_DIM(2, input);
+    CHECK_DIM(2, output);
+    CHECK_DIM(2, scales);
+    CHECK_INPUT(input);
+    CHECK_INPUT(output);
+    CHECK_INPUT(scales);
+    CHECK_DEVICE(output, input);
+    CHECK_DEVICE(scales, input);
 
-    auto const m = data_shape[0];
-    auto const n = data_shape[1];
+    auto const m = input.size(0);
+    auto const n = input.size(1);
 
     TVM_FFI_ICHECK(m >= 0 && m <= std::numeric_limits<int32_t>::max())
         << "M must be a nonnegative int32";
     TVM_FFI_ICHECK(n >= 0 && n <= std::numeric_limits<int32_t>::max())
         << "N must be a nonnegative int32";
-    TVM_FFI_ICHECK(is_fp8_e4m3fn(valueE4M3.dtype())) << "valueE4M3 must be float8_e4m3fn";
-    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(scaleFP8SF.dtype()), float32_code)
-        << "scaleFP8SF must be float32";
-    TVM_FFI_ICHECK(valueE4M3.size(0) == m && valueE4M3.size(1) == n) << "valueE4M3 shape mismatch";
-    int64_t const expected_scale_cols = (n + 127) / 128;
-    int64_t const expected_scale_rows = ((m + 3) / 4) * 4;
-    TVM_FFI_ICHECK(scaleFP8SF.size(0) == expected_scale_cols &&
-                   scaleFP8SF.size(1) == expected_scale_rows)
-        << "scaleFP8SF shape mismatch";
+    const auto dtype = encode_dlpack_dtype(input.dtype());
+    TVM_FFI_ICHECK(dtype == bfloat16_code || dtype == float16_code)
+        << "Expected BF16 or FP16 for 1x128 quantization";
+    TVM_FFI_ICHECK(is_fp8_e4m3fn(output.dtype())) << "output must be float8_e4m3fn";
+    TVM_FFI_ICHECK_EQ(encode_dlpack_dtype(scales.dtype()), float32_code)
+        << "scales must be float32";
+    CHECK_SHAPE(output, input);
+    int64_t const k_groups = (n + 127) / 128;
+    int64_t const padded_m = ((m + 3) / 4) * 4;
+    TVM_FFI_ICHECK(scales.size(0) == k_groups && scales.size(1) == padded_m)
+        << "scales shape mismatch";
     if (m == 0 || n == 0) return;
-    TVM_FFI_ICHECK(input.data_ptr() != nullptr && valueE4M3.data_ptr() != nullptr &&
-                   scaleFP8SF.data_ptr() != nullptr)
+    TVM_FFI_ICHECK(input.data_ptr() != nullptr && output.data_ptr() != nullptr &&
+                   scales.data_ptr() != nullptr)
         << "quantize input/output tensors must be non-null";
 
-    // The vectorized launcher checks alignment at the start of each view.
+    // Check view start addresses so neither vectorized nor scalar loads/stores misalign.
     auto data = [](const TensorView& t) {
       return static_cast<char*>(t.data_ptr()) + t.byte_offset();
     };
-    auto* act_buffer = reinterpret_cast<__nv_fp8_e4m3*>(data(valueE4M3));
-    auto* act_scale_buffer = reinterpret_cast<float*>(data(scaleFP8SF));
+    char* input_bytes = data(input);
+    char* output_bytes = data(output);
+    char* scale_bytes = data(scales);
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(input_bytes) % 2, 0u)
+        << "input must be 2-byte aligned";
+    TVM_FFI_ICHECK_EQ(reinterpret_cast<uintptr_t>(scale_bytes) % 4, 0u)
+        << "scales must be 4-byte aligned";
 
+    ffi::CUDADeviceGuard device_guard(input.device().device_id);
+    auto* act_buffer = reinterpret_cast<__nv_fp8_e4m3*>(output_bytes);
+    auto* act_scale_buffer = reinterpret_cast<float*>(scale_bytes);
     auto stream = get_stream(input.device());
 
-    const auto dtype = encode_dlpack_dtype(input.dtype());
     if (dtype == float16_code) {
       kernels::fp8_1x128_cs(act_buffer, act_scale_buffer,
-                            reinterpret_cast<__half const*>(data(input)), n, m, stream);
+                            reinterpret_cast<__half const*>(input_bytes), n, m, stream);
     } else {
-      TVM_FFI_ICHECK_EQ(dtype, bfloat16_code) << "Expected BF16 or FP16 for 1x128 quantization";
       runner_bf16_fp8_->fp8CS1x128(act_buffer, act_scale_buffer,
-                                   reinterpret_cast<__nv_bfloat16 const*>(data(input)), n, m,
+                                   reinterpret_cast<__nv_bfloat16 const*>(input_bytes), n, m,
                                    stream);
     }
   }
