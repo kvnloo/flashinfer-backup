@@ -15794,9 +15794,14 @@ def fp8_blockscale_gemm_sm90(
         else runner.get_workspace_size(M, N, K)
     )
     if workspace_size > 0:
-        workspace = _get_stream_cache_buf(
-            "fp8_blockscale_gemm_sm90_workspace", workspace_size, input.device
-        )
+        if input.is_cuda and torch.cuda.is_current_stream_capturing():
+            workspace = torch.empty(
+                workspace_size, dtype=torch.uint8, device=input.device
+            )
+        else:
+            workspace = _get_stream_cache_buf(
+                "fp8_blockscale_gemm_sm90_workspace", workspace_size, input.device
+            )
         runner.configure_workspace(workspace)
 
     runner.run_gemm(input, weight, out, input_scale, weight_scale)
