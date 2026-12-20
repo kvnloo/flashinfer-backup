@@ -12033,6 +12033,19 @@ def _cute_dsl_gemm_fp4_runner(
 _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
 
+def _sm121_nvfp4_group_m(m: int, n: int, k: int, tile_m: int) -> int:
+    # On GB10 the default M-major walk loses A reuse for large prefills.
+    # Group M tiles across N to keep the packed A panel (9/16 byte per
+    # element including scales) within 16 MiB of the 24 MiB L2.
+    # Narrow outputs (N=2048) can regress with 64-row prefetch tactics.
+    if m < 4096 or n < 4096 or m * k < 32 * 1024**2 or not 4096 <= k <= 28672:
+        return 1
+    rows = 4096 if k <= 7168 else 2048 if k <= 14336 else 1024
+    # The scheduler rounds up incomplete groups. Keep the original order
+    # for tails so the persistent grid always covers exactly the live tiles.
+    return rows // tile_m if m % rows == 0 else 1
+
+
 def _b12x_gemm_fp4_runner(
     sm_major: int,
     sm_minor: int,
@@ -12180,7 +12193,18 @@ def _b12x_gemm_fp4_runner(
             sf_n = (n + 127) // 128
             sf_k = (real_k // sf_vec_size + 3) // 4
 
+            group_m = 1
+            if (
+                (sm_major, sm_minor) == (12, 1)
+                and use_nvfp4
+                and out_dtype == torch.bfloat16
+                and mma_tiler_mn in ((128, 128), (64, 128), (128, 64), (64, 64))
+                and not swap_ab
+            ):
+                group_m = _sm121_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0])
+
             cache_key = (
+                group_m,
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -12200,6 +12224,7 @@ def _b12x_gemm_fp4_runner(
                 cluster_shape_mn,
                 use_prefetch=use_prefetch,
                 enable_pdl=enable_pdl,
+                group_m=group_m,
                 swap_ab=swap_ab,
                 use_tma_store=use_tma_store,
             )

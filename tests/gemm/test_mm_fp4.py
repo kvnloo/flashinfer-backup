@@ -501,6 +501,39 @@ def test_mm_fp4_b12x_output_row_alignment(
                 check_output()
 
 
+@pytest.mark.parametrize("tile_m", [64, 128])
+def test_mm_fp4_b12x_sm121_prefill_raster_cache(monkeypatch, tile_m):
+    # The compiled kernel has dynamic M, but a grouped raster cannot be
+    # reused for a tail. Exercise both orders with identical prefix rows.
+    if get_compute_capability(torch.device("cuda")) != (12, 1) or not version_at_least(
+        torch.version.cuda, "13.0"
+    ):
+        pytest.skip("Requires SM121 and CUDA 13+")
+
+    from flashinfer.gemm import gemm_base
+
+    cache = {}
+    monkeypatch.setattr(gemm_base, "_B12X_MM_FP4_KERNEL_CACHE", cache)
+    runner = gemm_base._b12x_gemm_fp4_runner(12, 1, True, torch.bfloat16, True)
+    m, n, k = 4096, 4096, 12288
+    _, _, a, sa, b, sb, alpha = _nvfp4_operands(m + 1, n, k)
+    tactic = ((tile_m, 128), (1, 1), False, False, "sm120", None)
+
+    def run(rows):
+        out = torch.full((rows, n), torch.nan, dtype=torch.bfloat16, device="cuda")
+        inputs = [a[:rows], b.T, sa, sb.T, alpha, None, out, None, None, None]
+        runner.forward(inputs, tactic=tactic)
+        assert torch.isfinite(out).all()
+        return out
+
+    grouped = run(m)
+    tail = run(m + 1)
+    assert len(cache) == 2
+    assert torch.equal(grouped, tail[:m])
+    assert torch.equal(run(m), grouped)
+    assert len(cache) == 2
+
+
 def test_mm_fp4_b12x_short_k_multi_wave():
     # One K tile and more work tiles than SMs stress the epilogue smem
     # handoff between a persistent CTA's work tiles, a regime the
