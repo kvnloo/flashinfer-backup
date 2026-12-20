@@ -648,26 +648,44 @@ def test_dense_fp8_deepgemm_narrow_n_swapab(m, n):
 
 @requires_sm90
 def test_dense_fp8_zero_dimensions():
-    """Zero M/N/K return zero workspace and preserve stock null-pointer checks."""
+    """Zero M/N/K return zero workspace and cleanly fast-return without TMA crashes."""
     runner = gemm_base.get_fp8_blockscale_gemm_runner_sm90()
     for dims in [(0, 128, 128), (16, 0, 128), (16, 128, 0)]:
         assert runner.get_workspace_size_for_dtypes(*dims, False, True) == 0
         assert runner.get_workspace_size_for_dtypes(*dims, False, False) == 0
         assert runner.get_workspace_size_for_dtypes(*dims, True, True) == 0
+
+    # K == 0: zero output without clobbering padding columns on strided slices.
+    backing = torch.full((4, 128), 7.0, device="cuda", dtype=torch.bfloat16)
+    out_strided = backing[:, :64]
     x = torch.randn(4, 0, device="cuda", dtype=torch.bfloat16)
-    w = torch.empty(128, 0, device="cuda", dtype=torch.float8_e4m3fn)
+    w = torch.empty(64, 0, device="cuda", dtype=torch.float8_e4m3fn)
     ws = torch.empty(1, 0, device="cuda", dtype=torch.float32)
-    out = torch.full((4, 128), 7.0, device="cuda", dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="input is null"):
-        fp8_blockscale_gemm_sm90(x, w, None, ws, out=out, backend="deepgemm")
-    with pytest.raises(RuntimeError, match="weight is null"):
-        fp8_blockscale_gemm_sm90(
-            torch.randn(4, 128, device="cuda", dtype=torch.bfloat16),
-            torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
-            None,
-            torch.empty(0, 1, device="cuda", dtype=torch.float32),
-            backend="deepgemm",
-        )
+    fp8_blockscale_gemm_sm90(x, w, None, ws, out=out_strided, backend="deepgemm")
+    assert torch.equal(out_strided, torch.zeros_like(out_strided))
+    assert torch.equal(
+        backing[:, 64:], torch.full((4, 64), 7.0, device="cuda", dtype=torch.bfloat16)
+    )
+
+    # N == 0: returns empty (4, 0) output.
+    out_n0 = fp8_blockscale_gemm_sm90(
+        torch.randn(4, 128, device="cuda", dtype=torch.bfloat16),
+        torch.empty(0, 128, device="cuda", dtype=torch.float8_e4m3fn),
+        None,
+        torch.empty(0, 1, device="cuda", dtype=torch.float32),
+        backend="deepgemm",
+    )
+    assert out_n0.shape == (4, 0)
+
+    # M == 0: returns empty (0, 128) output.
+    out_m0 = fp8_blockscale_gemm_sm90(
+        torch.empty(0, 128, device="cuda", dtype=torch.bfloat16),
+        torch.empty(128, 128, device="cuda", dtype=torch.float8_e4m3fn),
+        None,
+        torch.ones(1, 1, device="cuda", dtype=torch.float32),
+        backend="deepgemm",
+    )
+    assert out_m0.shape == (0, 128)
 
 
 if __name__ == "__main__":
