@@ -14,8 +14,6 @@ import statistics
 import tempfile
 import threading
 import weakref
-
-import tqdm
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field, replace
 from typing import (
@@ -30,10 +28,11 @@ from typing import (
 )
 
 import torch
+import tqdm
 from packaging.version import InvalidVersion, Version
 
 from flashinfer.api_logging import cake_auto_candidates_enabled
-from flashinfer.autotune_cache import _ManagedCacheRecord
+from flashinfer.autotune_cache import _ManagedCacheRecord, _hydrate_from_store
 from flashinfer.tllm_utils import delay_kernel, get_trtllm_utils_module
 from flashinfer.utils import (
     next_positive_power_of_2,
@@ -1485,6 +1484,9 @@ def autotune(
         if os.path.isfile(cache):
             tuner.load_configs(cache)
         else:
+            # Peers with a local file invalidate their hot answers in load_configs.
+            with tuner._lock:
+                tuner._cache_epoch += 1
             tuner._observe_cache_generation(cache, None)
             if tune_mode:
                 _log_cold_cache_hint(os.path.abspath(cache))
@@ -2375,11 +2377,6 @@ class _V2Local(threading.local):
     sites in this file only — the v1 ``autotune()`` / ``save_configs`` /
     ``load_configs`` path predates it and is not covered.
 
-    A single slot rather than a stack: autotune_v2 does not nest
-    (nesting raises), so a stack bought nothing; a per-thread slot keeps
-    concurrent threads isolated (each in its own context targets its own
-    store) without the stack machinery.
-
     ``active`` — a v2 context is open on this thread.
     ``store``  — its managed store (``None`` = disk forbidden this context).
     ``measure``— its MeasurementPolicy (or ``None``).
@@ -2389,8 +2386,16 @@ class _V2Local(threading.local):
     store: Any = None
     measure: Any = None
     cache_scope: str = "process"
+    frame_ids = itertools.count(1)
+    managed_only: bool = False
     replay_report: Any = None
     strict_replay: bool = False
+    provisional: dict[tuple, tuple] | None = None
+
+    def __init__(self):
+        # A workspace can move between threads. Ambient replay must compare
+        # equal even if the threads have used different scopes in the past.
+        self.frames = [0]
 
 
 class AutoTuner:
@@ -2505,6 +2510,7 @@ class AutoTuner:
         # context-free serving keeps resolving to it; inside a context the
         # per-thread _v2_local record overrides it (see _active_managed_store).
         self._managed_cache: Any | None = None
+        self._cache_epoch = 0
         # Process-wide registry of managed store objects keyed by identity
         # (root, canonical-manifest): switching between identities reuses the
         # same store object (and its hit/miss memos) instead of rebuilding +
@@ -2840,6 +2846,159 @@ class AutoTuner:
             return local.store
         return self._managed_cache
 
+    @property
+    def has_managed_store(self) -> bool:
+        """Whether lookups currently use an attached autotune_v2 store."""
+        return self._active_managed_store is not None
+
+    @property
+    def disk_cache_enabled(self) -> bool:
+        """Whether the caller permits persistence, including compatibility files."""
+        return not self._in_v2_context or self.has_managed_store
+
+    @property
+    def served_cache_token(self) -> tuple:
+        """Lock-free identity for callers caching resolved launch configurations.
+
+        Store switches and invalidations must be coordinated across ranks
+        before resuming collective operations.
+        """
+        return (
+            self._winner_cache_identity(),
+            self._isolate_legacy_configs,
+            self._cache_epoch,
+            self._v2_local.frames[-1],
+        )
+
+    @contextlib.contextmanager
+    def managed_tuning(self, *, persist: bool):
+        """Keep legacy hits out of managed measurement and its durability check."""
+        local = self._v2_local
+        previous = local.managed_only
+        local.managed_only = True
+        try:
+            with (
+                contextlib.nullcontext()
+                if persist
+                else self._suppress_managed_publish()
+            ):
+                yield
+        finally:
+            local.managed_only = previous
+
+    def ensure_managed_winner(
+        self,
+        custom_op: str,
+        runner: TunableRunner,
+        inputs: list[torch.Tensor],
+        tuning_config: TuningConfig,
+    ) -> None:
+        """Require a managed winner to survive restart after collective tuning."""
+        with self._lock:
+            store = self._active_managed_store
+            if (
+                store is None
+                or self._v2_local.provisional is not None
+                or custom_op in self._effective_skip_ops
+            ):
+                return
+            key = self._get_cache_key(
+                custom_op,
+                runner,
+                self._get_input_sizes(inputs),
+                tuning_config,
+                runner.get_cache_key_extras(inputs),
+            )
+            identity = self._winner_cache_identity()
+            winner = self._winner_partition(identity).get(key)
+            if winner is None:
+                # A fallback without a measured record must never reach disk.
+                raise ValueError(f"no managed winner for {key.file_key}")
+            candidates = self._profiling_cache_candidates.get((identity, key))
+            record = _ManagedCacheRecord(
+                key.runner_class_name,
+                _tactic_to_json(winner[0]),
+                self._profiling_cache_policies.get((identity, key)),
+                candidates.file_keys if candidates is not None else None,
+            )
+            store._ensure_persisted(key.key_fields, record)
+
+    @contextlib.contextmanager
+    def _suppress_managed_publish(self):
+        """Keep provisional winners in the active partition without changing disk."""
+        local = self._v2_local
+        previous = local.provisional
+        winners: dict[tuple, tuple] = {}
+        local.provisional = winners
+        try:
+            yield
+        finally:
+            local.provisional = previous
+            # Wait for choose_one's policy check, then mark only our own
+            # winners for remeasurement. Another thread may have replaced one.
+            with self._lock:
+                for policy_key, winner in winners.items():
+                    if policy_key not in self._profiling_cache_policies:
+                        continue
+                    identity, key = policy_key
+                    if self._winner_partition(identity).get(key) is winner:
+                        self._profiling_cache_policies[policy_key] = None
+
+    def get_served_configs(self, custom_op: str) -> dict[str, tuple[str, Any]]:
+        """Snapshot tuned entries by file key in replay precedence order.
+
+        Includes memory, user-loaded files and the active managed store.
+        Input-dependent validation and descriptor resolution remain the job
+        of :meth:`search_cache`. Bundled defaults are not tuned entries.
+        """
+        result: dict[str, tuple[str, Any]] = {}
+        prefix = f"({custom_op!r}, "
+
+        def include(key: str, runner: str, tactic: Any) -> None:
+            if key in result or not key.startswith(f"{prefix}{runner!r}, "):
+                return
+            tactic = _json_to_tactic(tactic)
+            if not self._blocklist.is_blocked(custom_op, runner, tactic):
+                result[key] = (runner, tactic)
+
+        with self._lock:
+            identity = self._winner_cache_identity()
+            for key, (tactic, _) in self._winner_partition(identity).items():
+                if key.custom_op == custom_op:
+                    include(key.file_key, key.runner_class_name, tactic)
+
+            if not self._isolate_legacy_configs:
+                excluded = self._excluded_file_keys.get(identity, ())
+                for file_key, (runner, tactic) in self._file_configs.items():
+                    if file_key.startswith(prefix) and file_key not in excluded:
+                        include(file_key, runner, tactic)
+
+            store = self._active_managed_store
+            if store is not None:
+                # clear_cache() leaves the store attached but drops its memos.
+                _hydrate_from_store(self, store)
+                rejected = self._rejected_file_keys.get(identity, ())
+                for (root, env, fields), record in self._managed_decoded.items():
+                    if (root, env) == identity and fields[:1] == (custom_op,):
+                        file_key = str(fields)
+                        if file_key not in rejected:
+                            include(file_key, record.runner, record.tactic)
+                for file_key, record in store._hits.items():
+                    if file_key.startswith(prefix) and file_key not in rejected:
+                        include(file_key, record.runner, record.tactic)
+                # Pin lazy hits and misses exactly as search_cache will see
+                # them. A writer may have replaced or retired a file since attach.
+                for file_key in list(store._unpreloaded_hits):
+                    if (
+                        file_key.startswith(prefix)
+                        and file_key not in result
+                        and file_key not in rejected
+                    ):
+                        current = store._lookup_record(file_key)
+                        if current is not None:
+                            include(file_key, current.runner, current.tactic)
+        return result
+
     def _has_tune_data(self, custom_op: str) -> bool:
         """Whether ``choose_one`` could return anything but the fallback for ``custom_op``.
 
@@ -2882,9 +3041,9 @@ class AutoTuner:
 
     @property
     def _isolate_legacy_configs(self) -> bool:
-        """Identified context scopes consume only their own winner sources."""
+        """Managed tuning and identified context scopes use their own winners."""
         local = self._v2_local
-        return (
+        return local.managed_only or (
             local.active
             and local.cache_scope == "context"
             and self._winner_cache_identity() is not None
@@ -4638,7 +4797,7 @@ class AutoTuner:
                         key.file_key
                     )
                     rejected_file_keys.add(key.file_key)
-                if store is not None:
+                if store is not None and self._v2_local.provisional is None:
                     self._managed_decoded.pop(
                         (str(store.root), store.env_hash, key.key_fields), None
                     )
@@ -4763,7 +4922,8 @@ class AutoTuner:
         """Publish a winner and its provenance through one ownership path."""
         policy = self._profiling_policy(tuning_config)
         identity = self._winner_cache_identity()
-        self._winner_cache()[key] = (tactic, profile)
+        winner = (tactic, profile)
+        self._winner_partition(identity)[key] = winner
         self._profiling_cache_policies[(identity, key)] = policy
         rejected = self._rejected_file_keys.get(identity)
         if rejected is not None:
@@ -4778,7 +4938,9 @@ class AutoTuner:
         self._dirty = True
         self._dirty_seq += 1
         store = self._active_managed_store
-        if store is not None:
+        if self._v2_local.provisional is not None:
+            self._v2_local.provisional[(identity, key)] = winner
+        elif store is not None:
             store.publish(
                 key.file_key,
                 key.runner_class_name,
@@ -6272,6 +6434,15 @@ class AutoTuner:
             # Advanced: manual load
             AutoTuner.get().load_configs("/path/to/config.json")
         """
+        try:
+            return self._load_configs(path)
+        finally:
+            # Even an ignored file can be accepted on a peer. Both ranks must
+            # invalidate hot collective answers before the next lookup.
+            with self._lock:
+                self._cache_epoch += 1
+
+    def _load_configs(self, path: str) -> bool:
         with open(path, "r") as f:
             configs = json.load(f)
 
@@ -6392,8 +6563,6 @@ class AutoTuner:
         _protocol_cache_key(namespace, "")
         store = self._active_managed_store
         if store is not None:
-            from flashinfer.autotune_cache import _hydrate_from_store
-
             _hydrate_from_store(self, store)
         identity = self._winner_cache_identity() or ("__memory__",)
         return self._protocol_record_partitions.setdefault(identity, {}).setdefault(
@@ -6583,6 +6752,7 @@ class AutoTuner:
             self._winner_partitions.clear()
             self._protocol_record_partitions.clear()
             self._protocol_cache_generation += 1
+            self._cache_epoch += 1
             self._managed_decoded.clear()
             # Forget the hydration markers too, or the next attach would
             # skip its bulk preload and every cleared key would pay a lazy

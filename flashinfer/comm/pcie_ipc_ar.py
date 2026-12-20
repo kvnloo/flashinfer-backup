@@ -15,18 +15,21 @@ limitations under the License.
 """
 
 import functools
-import math
 import hashlib
+import json
+import math
 import os
 import warnings
+from contextlib import nullcontext
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Literal, Optional, Sequence, Tuple, Union
 
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
 
 from ..api_logging import flashinfer_api
+from ..autotuner import AutoTuner, _tactic_to_json
 from ..trace.templates.comm import pcie_ipc_all_reduce_trace
 from ..jit.comm import gen_pcie_ipc_comm_module
 from ..utils import register_custom_op
@@ -41,7 +44,7 @@ from .pcie_ipc_tuning import (
     TUNE_WARMUP,
     generate_tune_batches,
     PcieIpcAllReduceRunner,
-    cache_covers_workspace,
+    _workspace_served_configs,
     default_cache_path,
     pack_config,
     pcie_ipc_tuning_config,
@@ -57,6 +60,29 @@ _SUPPORTED_WORLD_SIZES = (2, 4, 8)
 # only. Rejecting here turns that into an unsupported shape rather than an
 # ICHECK partway through a collective.
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+_FileCacheArg = Optional[Union[str, os.PathLike[str], Literal[False]]]
+
+
+def _normalize_file_cache_arg(
+    value: _FileCacheArg, name: str, default: Optional[str], tuner: AutoTuner
+) -> Tuple[Optional[str], Optional[str]]:
+    """Return a path or a validation error to exchange before ranks diverge."""
+    if value is False:
+        return None, None
+    if value is not None:
+        invalid = f"{name} must be a text path, False or None"
+        if not isinstance(value, (str, os.PathLike)):
+            return None, invalid
+        try:
+            path = os.fspath(value)
+        except Exception as exc:
+            return None, f"{invalid}: {exc}"
+        if not isinstance(path, str):
+            return None, invalid
+        default = path or default
+    if tuner.has_managed_store or not tuner.disk_cache_enabled:
+        return None, None
+    return default, None
 
 
 def _spin_timeout_ns() -> int:
@@ -201,18 +227,19 @@ class PcieIpcAllReduceWorkspace:
         the hop from rank h to rank h+1) instead of deriving it from the probe.
         It shapes the pipelined copy-engine ring's chunks on SM120 and keys the
         tune cache; a wrong mask costs speed, not correctness.
-    tune_cache : str, optional
-        Where tuned configurations are read from at construction and written by
-        :meth:`tune`. Defaults to ``FLASHINFER_AUTOTUNE_DIR`` (or the workspace
-        directory). Give the same path to both, or a tuned result will not be
-        found by the next process.
+    tune_cache : str, os.PathLike or False, optional
+        JSON file to load at construction and save from :meth:`tune`. Defaults
+        to a per-world-size file under ``FLASHINFER_AUTOTUNE_DIR`` or the
+        workspace directory. Pass ``False`` to disable the file. An attached
+        ``autotune_v2`` store takes precedence over any path. A context with
+        ``persistent_cache=False`` disables both forms of disk persistence.
 
     Notes
     -----
     Launch configurations start from a seed default that is workable rather
     than fast (see :mod:`~flashinfer.comm.pcie_ipc_policy`). Tune once to
-    replace it with measurements from this machine; the result is persisted and
-    later processes pick it up when the workspace is built. Tuning never changes
+    replace it with measurements from this machine. With persistence enabled,
+    later processes pick them up when the workspace is built. Tuning never changes
     which shapes are supported, only which kernel a supported shape runs.
 
     Examples
@@ -235,7 +262,7 @@ class PcieIpcAllReduceWorkspace:
         max_blocks: int = AR_MAX_BLOCKS,
         profile: Optional[str] = None,
         tune_batches: Optional[Sequence[int]] = None,
-        tune_cache: Optional[str] = None,
+        tune_cache: _FileCacheArg = None,
         ce_slow_hops: Optional[int] = None,
     ) -> None:
         # Construction is a staged transaction. Every rank must execute the same
@@ -258,10 +285,9 @@ class PcieIpcAllReduceWorkspace:
         self.memop_supported = False
         self.slow_hops = 0
         self.profile_reason = ""
-        # Resolved launch configurations, keyed exactly. Consulted before any
-        # AutoTuner call because even a pure cache lookup there takes a global
-        # lock, which is real overhead at this operator's scale.
+        # Exact shape hits avoid both the tuner's global lock and a collective.
         self._tuned: Dict[Tuple[int, int, torch.dtype], IpcLaunchConfig] = {}
+        self._tuned_cache_token: Optional[tuple] = None
         self._runner: Optional[PcieIpcAllReduceRunner] = None
         self._tune_group: Optional[ProcessGroup] = None
         # None means "derive a ladder from max_numel at tune() time". An
@@ -270,14 +296,23 @@ class PcieIpcAllReduceWorkspace:
         self._tune_batches = (
             None if tune_batches is None else tuple(int(b) for b in tune_batches)
         )
-        self._tune_cache = tune_cache or default_cache_path(self.world_size)
         self._tune_cache_exists = False
         self._tuned_configs_loaded = False
         self._warned_untuned = False
         self._warned_stale_entry = False
 
         # --- stage 1: local validation, encoded rather than raised -----------
-        error: Optional[str] = None
+        try:
+            # A cold tuner can fail while reading a rank-local blocklist.
+            tuner = AutoTuner.get()
+            managed_store = tuner.has_managed_store
+            self._tune_cache, error = _normalize_file_cache_arg(
+                tune_cache, "tune_cache", default_cache_path(self.world_size), tuner
+            )
+        except Exception as exc:
+            self._tune_cache = None
+            managed_store = False
+            error = f"{type(exc).__name__}: {exc}"
         if self.world_size not in _SUPPORTED_WORLD_SIZES:
             error = (
                 f"world size {self.world_size} unsupported; "
@@ -320,6 +355,7 @@ class PcieIpcAllReduceWorkspace:
             # that disagree would resolve different configurations.
             "tune_batches": self._tune_batches,
             "tune_cache": self._tune_cache,
+            "managed_store": managed_store,
         }
         self._joint_check(local, "validating arguments")
 
@@ -385,10 +421,7 @@ class PcieIpcAllReduceWorkspace:
             self.destroy()
             raise
 
-        # --- stage 4: tuned configurations, if any have been persisted -------
-        # Loaded once, here, and never reloaded: a rank that picks up a file
-        # update its peers have not seen would choose a different kernel, and
-        # the group hangs rather than erroring.
+        # --- stage 4: agree on the configurations available for replay ------
         try:
             self._init_tuning()
         except Exception:
@@ -515,35 +548,50 @@ class PcieIpcAllReduceWorkspace:
     def _init_tuning(self) -> None:
         """Build the runner and load any persisted configurations. Collective."""
         self._runner = PcieIpcAllReduceRunner(self)
+        tuner = AutoTuner.get()
         path = self._tune_cache
-        exists = os.path.isfile(path)
+        exists = (
+            path is not None
+            and not tuner.has_managed_store
+            and tuner.disk_cache_enabled
+            and os.path.isfile(path)
+        )
         # Whether the file is there has to be a group fact before anyone acts
         # on it: half a group running tuned configurations and half running the
         # seed is a hang, not a slowdown.
-        self._joint_check({"error": None, "cache": exists}, "checking the tune cache")
-        self._tune_cache_exists = exists
-        if exists:
-            from ..autotuner import AutoTuner
-
-            AutoTuner.get().load_configs(path)
-        # Settled against the loaded keys, where the answer is known, rather
-        # than inferred from a miss later.
-        self._tuned_configs_loaded = exists and cache_covers_workspace(
-            self.world_size,
-            self.profile,
-            self.max_blocks,
-            self.max_numel,
-            self.memop_supported,
-            self.slow_hops,
+        self._joint_check(
+            {"error": None, "cache": exists, "managed_store": tuner.has_managed_store},
+            "checking the tune cache",
         )
+        self._tune_cache_exists = exists
+        try:
+            if exists and path is not None:
+                tuner.load_configs(path)
+            served = self._served_configs()
+            self._tuned_configs_loaded = bool(served)
+            self._tuned_cache_token = tuner.served_cache_token
+            digest = self._cache_digest(served)
+        except Exception as exc:
+            self._joint_check(
+                {"error": f"{type(exc).__name__}: {exc}"}, "loading the tune cache"
+            )
+            raise
         self._joint_check(
             {
                 "error": None,
-                "digest": self._cache_digest(),
+                "digest": digest,
                 "covers": self._tuned_configs_loaded,
             },
             "loading the tune cache",
         )
+
+    def _cache_source_label(self) -> str:
+        tuner = AutoTuner.get()
+        if tuner.has_managed_store:
+            return "the attached autotune_v2 store"
+        if self._tune_cache is not None and tuner.disk_cache_enabled:
+            return self._tune_cache
+        return "the in-memory autotune cache"
 
     def _warn_stale_tuned_entry(self, tactic) -> None:
         """Say once that the cache holds entries this build no longer accepts."""
@@ -551,15 +599,15 @@ class PcieIpcAllReduceWorkspace:
             return
         self._warned_stale_entry = True
         warnings.warn(
-            f"PCIe IPC all-reduce ignored a tuned entry from {self._tune_cache}: "
+            f"PCIe IPC all-reduce ignored a tuned entry from {self._cache_source_label()}: "
             f"tactic {tactic!r} is not launchable in this build, so this shape "
             "falls back to a seed configuration. The cache key still matches, "
             "so this is not a stale workspace -- it is a cache written before "
             "the set of legal configurations narrowed. Re-tune to regain the "
-            "measured configurations; other shapes in the same file may still "
+            "measured configurations; other shapes in the same cache may still "
             "be in use, so the loss is partial and otherwise unsignalled.",
             UserWarning,
-            stacklevel=4,
+            stacklevel=5,
         )
 
     def _warn_if_untuned(self) -> None:
@@ -578,7 +626,8 @@ class PcieIpcAllReduceWorkspace:
         if self._tuned_configs_loaded or self._warned_untuned:
             return
         self._warned_untuned = True
-        if self._tune_cache_exists:
+        source = self._cache_source_label()
+        if self._tune_cache_exists and source == self._tune_cache:
             # Stream-publication workspaces also key on the ring's slow hops,
             # which follow the rank-to-GPU mapping and can be pinned with
             # ce_slow_hops= so tuning and serving agree.
@@ -588,7 +637,7 @@ class PcieIpcAllReduceWorkspace:
                 else ""
             )
             warnings.warn(
-                f"PCIe IPC all-reduce loaded {self._tune_cache} but it holds no "
+                f"PCIe IPC all-reduce loaded {source} but it holds no "
                 f"entry for this workspace ({self.world_size} ranks, "
                 f"max_numel={self.max_numel}, max_blocks={self.max_blocks}, "
                 f"profile={self.profile}{hops}); it was tuned for a different one, so "
@@ -596,37 +645,41 @@ class PcieIpcAllReduceWorkspace:
                 "this workspace's parameters, or build it with the ones the "
                 "cache was written for.",
                 UserWarning,
-                stacklevel=4,
+                stacklevel=5,
             )
         else:
             warnings.warn(
                 "PCIe IPC all-reduce is running seed launch configurations: "
-                f"nothing has been tuned for {self.world_size} ranks on this "
-                f"machine ({self._tune_cache} does not exist). The seed picks a "
-                "workable kernel, not a fast one. Call workspace.tune([hidden]) "
-                "once per machine; the result is persisted and later processes "
-                "pick it up.",
+                f"no entry for this workspace ({self.world_size} ranks) in "
+                f"{source}. Call workspace.tune([hidden]) on every rank.",
                 UserWarning,
-                stacklevel=4,
+                stacklevel=5,
             )
 
-    def _cache_digest(self) -> str:
-        """Fingerprint of the tuned entries this rank will actually use.
-
-        ``load_configs`` silently drops entries whose metadata does not match
-        the machine, so "we all read the same file" is not the same as "we all
-        hold the same table".
-        """
-        from ..autotuner import AutoTuner
-
-        prefix = f"('{PCIE_IPC_CUSTOM_OP}'"
-        tuner = AutoTuner.get()
-        entries = sorted(
-            (key, repr(value))
-            for key, value in tuner._file_configs.items()
-            if key.startswith(prefix)
+    def _served_configs(self) -> Dict[str, Tuple[str, object]]:
+        return _workspace_served_configs(
+            self.world_size,
+            self.profile,
+            self.max_blocks,
+            self.max_numel,
+            self.memop_supported,
+            self.slow_hops,
         )
-        return hashlib.sha256(repr(entries).encode()).hexdigest()[:16]
+
+    def _cache_digest(
+        self, served: Optional[Dict[str, Tuple[str, object]]] = None
+    ) -> str:
+        """Compare the same workspace's winners across rank-local cache roots."""
+        if served is None:
+            served = self._served_configs()
+        entries = [
+            (key, runner, _tactic_to_json(tactic))
+            for key, (runner, tactic) in sorted(served.items())
+        ]
+        payload = json.dumps(
+            entries, sort_keys=True, separators=(",", ":"), default=repr
+        )
+        return hashlib.sha256(payload.encode()).hexdigest()[:16]
 
     def tuned_launch_config(self, inp: torch.Tensor) -> Optional[IpcLaunchConfig]:
         """Launch configuration for ``inp``, measured if one has been persisted.
@@ -637,12 +690,20 @@ class PcieIpcAllReduceWorkspace:
         Inside an ``autotune(True)`` context this runs the search; outside one
         it is a lookup. Same split as the other tunable ops in this library.
         """
+        return self._tuned_launch_config(inp, allow_file_reload=True)
+
+    def _tuned_launch_config(
+        self, inp: torch.Tensor, *, allow_file_reload: bool
+    ) -> Optional[IpcLaunchConfig]:
         seed = self.launch_config(inp)
         if seed is None:
             return None
-        from ..autotuner import AutoTuner
-
         tuner = AutoTuner.get()
+        token = getattr(tuner, "served_cache_token", None)
+        if token != self._tuned_cache_token:
+            self._tuned.clear()
+            self._tuned_configs_loaded = bool(self._served_configs())
+            self._tuned_cache_token = token
         key = (inp.numel(), inp.shape[-1], inp.dtype)
         # The hot cache is skipped while tuning, so a search that has more
         # shapes to cover is not short-circuited by an earlier answer.
@@ -664,12 +725,19 @@ class PcieIpcAllReduceWorkspace:
                 "capture -- after tune(), which clears this cache -- or pass "
                 "config= explicitly at the call site."
             )
-        config = self._resolve_tuned(inp, seed, tuner)
+        config = self._resolve_tuned(
+            inp, seed, tuner, allow_file_reload=allow_file_reload
+        )
         self._tuned[key] = config
         return config
 
     def _resolve_tuned(
-        self, inp: torch.Tensor, seed: IpcLaunchConfig, tuner
+        self,
+        inp: torch.Tensor,
+        seed: IpcLaunchConfig,
+        tuner,
+        *,
+        allow_file_reload: bool = True,
     ) -> IpcLaunchConfig:
         """Cold path: search or look up, then make the group agree."""
         hidden = inp.shape[-1]
@@ -697,8 +765,14 @@ class PcieIpcAllReduceWorkspace:
                 # candidates; short-circuiting before ``choose_one`` is what
                 # would otherwise swallow it. It is the actionable half of the
                 # diagnosis -- the caller is tuning, so "go tune" is not.
-                warn_no_tune_group(stacklevel=4)
-                if self._tune_cache_exists:
+                warn_no_tune_group(stacklevel=5)
+                if (
+                    allow_file_reload
+                    and self._tune_cache_exists
+                    and self._tune_cache is not None
+                    and not getattr(tuner, "has_managed_store", False)
+                    and getattr(tuner, "disk_cache_enabled", True)
+                ):
                     tuner.load_configs(self._tune_cache)
             _, _, tactic, _ = tuner.search_cache(
                 PCIE_IPC_CUSTOM_OP,
@@ -734,13 +808,12 @@ class PcieIpcAllReduceWorkspace:
             warnings.warn(
                 "ranks resolved different tuned configurations for shape "
                 f"{tuple(inp.shape)}; falling back to the seed configuration. "
-                "The tune cache is inconsistent across ranks -- delete "
-                f"{self._tune_cache} and re-tune.",
+                f"Check {self._cache_source_label()} and re-tune on every rank.",
                 RuntimeWarning,
-                stacklevel=3,
+                stacklevel=4,
             )
             return seed
-        if not tuner.is_tuning_mode:
+        if config is seed and not tuner.is_tuning_mode:
             self._warn_if_untuned()
         return config
 
@@ -890,25 +963,17 @@ class PcieIpcAllReduceWorkspace:
         hiddens: Sequence[int],
         *,
         dtype: torch.dtype = torch.bfloat16,
-        cache: Optional[str] = None,
+        cache: _FileCacheArg = None,
         tune_group=None,
         warmup: int = TUNE_WARMUP,
         repeat: int = TUNE_REPEAT,
     ) -> Dict[Tuple[int, int], IpcLaunchConfig]:
         """Measure the launch configuration for every tuned shape. Collective.
 
-        A convenience wrapper around the library's usual tuning idiom::
-
-            with flashinfer.autotune(True, cache=path):
-                for batch in batches:
-                    ws.all_reduce(sample(batch))
-
-        which also works, and does the same thing. This adds what a collective
-        needs on top of it: a gloo subgroup for the timing reduction so every
-        rank picks the same kernel, longer timing runs than the library default
-        (the library defaults resolve too little at this scale), a check that
-        every rank agrees on the arguments, and a single writer for the result
-        file.
+        Ranks check their arguments and reduce timings over a gloo subgroup
+        so every rank picks the same kernel. Each rank publishes its winners
+        to the active ``autotune_v2`` store. When using a separate JSON file,
+        only rank zero writes it.
 
         Every rank must call this with identical arguments, and clocks should be
         pinned first (``nvidia-smi -lgc``): boost drift is larger than the
@@ -929,9 +994,11 @@ class PcieIpcAllReduceWorkspace:
         dtype : torch.dtype
             Which of the two supported dtypes to measure. Both are 2 bytes so
             the traffic is identical, but they take different conversion paths.
-        cache : str, optional
-            Where to persist results. Defaults to the workspace's
-            ``tune_cache``, which is also where the next process reads them.
+        cache : str, os.PathLike or False, optional
+            Override the workspace's JSON path for this save, or pass
+            ``False`` to skip JSON reads and writes during this call.
+            An active ``autotune_v2`` store or ``persistent_cache=False``
+            context takes precedence.
         tune_group : ProcessGroup, optional
             Group used to reduce per-candidate timings so every rank picks the
             same winner. Built here as a gloo subgroup when the workspace spans
@@ -939,9 +1006,9 @@ class PcieIpcAllReduceWorkspace:
             ``new_group`` is collective over the *default* group and building
             one here would hang a job whose workspace is a strict subgroup.
         warmup, repeat : int
-            Untimed and timed iterations per candidate. The library defaults
-            time too short a span to resolve candidates for a collective this
-            fast, so these default higher.
+            Untimed and timed iterations per candidate. ``warmup`` must be
+            nonnegative and ``repeat`` positive. This collective needs more
+            samples than the library defaults to distinguish fast candidates.
 
         Returns
         -------
@@ -952,36 +1019,48 @@ class PcieIpcAllReduceWorkspace:
         Raises
         ------
         ValueError
-            If none of ``hiddens`` yields a shape the kernels admit -- otherwise
-            the call is a silent no-op.
+            If ranks disagree on arguments or winners, sample counts are
+            invalid, no requested shape is supported, or a full run cannot
+            persist a managed winner.
         """
-        from ..autotuner import (
-            AutoTuner,
-            autotune,
-            get_autotune_process_group,
-            set_autotune_process_group,
-        )
-
-        hiddens = tuple(int(h) for h in hiddens)
-        path = cache or self._tune_cache
         # Everything the collective profiling contract requires to match, in
         # one gather. A blocklist set on one rank alone silently shortens that
         # rank's candidate list, and the timing reduction then deadlocks on the
         # first divergence.
-        self._joint_check(
-            {
-                "error": None,
+        try:
+            if type(warmup) is not int:
+                raise ValueError("warmup must be an integer")
+            if type(repeat) is not int:
+                raise ValueError("repeat must be an integer")
+            hiddens = tuple(int(h) for h in hiddens)
+            tuner = AutoTuner.get()
+            path, error = _normalize_file_cache_arg(
+                cache, "cache", self._tune_cache, tuner
+            )
+            managed = tuner.has_managed_store
+            local = {
+                "error": error,
                 "hiddens": hiddens,
                 "dtype": str(dtype),
                 "cache": path,
+                "managed_store": managed,
                 "warmup": warmup,
                 "repeat": repeat,
                 "tune_batches": self._tune_batches,
                 "blocklist": os.environ.get("FLASHINFER_TACTICS_BLOCKLIST", ""),
-                "digest": self._cache_digest(),
-            },
-            "starting a tuning run",
-        )
+            }
+        except Exception as exc:
+            # Invalid arguments may themselves be unsafe to serialize.
+            local = {
+                "error": f"{type(exc).__name__}: {exc}",
+                "cache": None,
+                "managed_store": False,
+            }
+        self._joint_check(local, "starting a tuning run")
+
+        if warmup < 0 or repeat <= 0:
+            raise ValueError("warmup must be nonnegative and repeat must be positive")
+        insufficient_samples = warmup < TUNE_WARMUP or repeat < TUNE_REPEAT
 
         if tune_group is None:
             tune_group = self._make_tune_group()
@@ -990,6 +1069,33 @@ class PcieIpcAllReduceWorkspace:
                 f"tune_group spans {dist.get_world_size(tune_group)} ranks but "
                 f"the workspace spans {self.world_size}"
             )
+
+        # A legacy hit cannot satisfy managed persistence. Keep the same
+        # sources through choose_one, result resolution and digest agreement.
+        with (
+            tuner.managed_tuning(persist=not insufficient_samples)
+            if managed
+            else nullcontext()
+        ):
+            return self._run_tuning(
+                hiddens, dtype, path, tune_group, warmup, repeat, insufficient_samples
+            )
+
+    def _run_tuning(
+        self,
+        hiddens: Sequence[int],
+        dtype: torch.dtype,
+        path: Optional[str],
+        tune_group: ProcessGroup,
+        warmup: int,
+        repeat: int,
+        insufficient_samples: bool,
+    ) -> Dict[Tuple[int, int], IpcLaunchConfig]:
+        from ..autotuner import (
+            autotune,
+            get_autotune_process_group,
+            set_autotune_process_group,
+        )
 
         tuner = AutoTuner.get()
         previous_group = get_autotune_process_group()
@@ -1050,7 +1156,7 @@ class PcieIpcAllReduceWorkspace:
             )
             if not covered:
                 raise ValueError(message)
-            warnings.warn(message, RuntimeWarning, stacklevel=2)
+            warnings.warn(message, RuntimeWarning, stacklevel=3)
 
         # Winners live in the in-memory cache now, so drop anything this
         # workspace resolved from the seed.
@@ -1062,8 +1168,8 @@ class PcieIpcAllReduceWorkspace:
         # internal streams and kernels to load, which a shortened warmup does
         # not absorb, so too few samples can pick the wrong data plane outright
         # rather than merely a worse block count within the right one.
-        if warmup < TUNE_WARMUP or repeat < TUNE_REPEAT:
-            if self.rank == 0:
+        if insufficient_samples:
+            if self.rank == 0 and (tuner.has_managed_store or path is not None):
                 warnings.warn(
                     f"not persisting the tuned configurations: they were "
                     f"measured with warmup={warmup} repeat={repeat}, below the "
@@ -1073,20 +1179,42 @@ class PcieIpcAllReduceWorkspace:
                     f"process that later loads it. The results are live in this "
                     f"process; re-run at the default counts to persist them.",
                     RuntimeWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
-        elif self.rank == 0:
+        elif path is not None and self.rank == 0:
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tuner.save_configs(path)
         # Nobody leaves before the file is on disk: a peer that rebuilt its
         # workspace first would load a half-written table.
         dist.barrier(group=self.group)
-        return {
-            (hidden, batch): self.tuned_launch_config(
-                torch.empty((batch, hidden), dtype=dtype, device=self.device)
+        results = {}
+        error = None
+        for hidden, batch in covered:
+            inp = torch.empty((batch, hidden), dtype=dtype, device=self.device)
+            results[hidden, batch] = self._tuned_launch_config(
+                inp,
+                allow_file_reload=path is not None,
             )
-            for hidden, batch in covered
-        }
+            # Finish every collective lookup even if one rank cannot persist.
+            if not insufficient_samples and error is None:
+                try:
+                    tuner.ensure_managed_winner(
+                        PCIE_IPC_CUSTOM_OP,
+                        self._runner,
+                        [inp],
+                        pcie_ipc_tuning_config(self._batches_for(hidden)),
+                    )
+                except Exception as exc:
+                    error = f"managed cache write failed for {(hidden, batch)}: {exc}"
+        # choose_one remeasures divergent hits. Compare the winners only
+        # after it has had a chance to repair the requested buckets.
+        try:
+            digest = self._cache_digest()
+        except Exception as exc:
+            digest = None
+            error = error or f"{type(exc).__name__}: {exc}"
+        self._joint_check({"error": error, "digest": digest}, "finishing a tuning run")
+        return results
 
     def _make_tune_group(self):
         """A gloo subgroup for reducing candidate timings.
@@ -1153,7 +1281,7 @@ class PcieIpcAllReduceWorkspace:
             f"this list. Pass tune_batches covering the shapes you serve, or "
             f"leave it unset to have the ladder derived from max_numel.",
             RuntimeWarning,
-            stacklevel=3,
+            stacklevel=4,
         )
 
     def destroy(self) -> None:
