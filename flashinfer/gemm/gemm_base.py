@@ -129,6 +129,7 @@ from .kernels.utils import (
 )
 from ..utils import (
     get_device_index,
+    get_device_properties,
     get_device_sm_count,
     get_native_fp4_dtype,
     get_sm_budget,
@@ -12033,17 +12034,26 @@ def _cute_dsl_gemm_fp4_runner(
 _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 
 
-def _sm121_nvfp4_group_m(m: int, n: int, k: int, tile_m: int) -> int:
-    # On GB10 the default M-major walk loses A reuse for large prefills.
-    # Group M tiles across N to keep the packed A panel (9/16 byte per
-    # element including scales) within 16 MiB of the 24 MiB L2.
-    # Narrow outputs (N=2048) can regress with 64-row prefetch tactics.
-    if m < 4096 or n < 4096 or m * k < 32 * 1024**2 or not 4096 <= k <= 28672:
+def _sm12x_nvfp4_group_m(m: int, n: int, k: int, tile_m: int, l2_bytes: int) -> int:
+    # NVFP4 uses 8 data bytes and one scale byte per 16 elements.
+    # Narrow outputs regressed with some 64-row prefetch tactics.
+    if n < 4096 or not 4096 <= k <= 28672 or l2_bytes <= 0:
         return 1
-    rows = 4096 if k <= 7168 else 2048 if k <= 14336 else 1024
-    # The scheduler rounds up incomplete groups. Keep the original order
-    # for tails so the persistent grid always covers exactly the live tiles.
-    return rows // tile_m if m % rows == 0 else 1
+    row_bytes = k * 9 // 16
+    # On GB10 (24 MiB) grouping helps at 3/4 of L2. With 128 MiB of
+    # L2, a 108 MiB input can still benefit from the original order.
+    threshold = l2_bytes * 3 // 4 if l2_bytes == 24 * 1024**2 else l2_bytes
+    if m * row_bytes < threshold:
+        return 1
+
+    # Cap the panel at 15.75 MiB on a 24 MiB GB10. Rounding up to 16 MiB
+    # regressed K=7200 and K=14400. Scale the budget with the device's L2.
+    # Preserve the original order for tails to avoid padding the grid.
+    panel_bytes = l2_bytes * 21 // 32
+    for rows in (4096, 2048, 1024):
+        if rows * row_bytes <= panel_bytes:
+            return rows // tile_m if m % rows == 0 else 1
+    return 1
 
 
 def _b12x_gemm_fp4_runner(
@@ -12195,13 +12205,15 @@ def _b12x_gemm_fp4_runner(
 
             group_m = 1
             if (
-                (sm_major, sm_minor) == (12, 1)
+                m >= 4096
+                and (sm_major, sm_minor) in ((12, 0), (12, 1))
                 and use_nvfp4
                 and out_dtype == torch.bfloat16
                 and mma_tiler_mn in ((128, 128), (64, 128), (128, 64), (64, 64))
                 and not swap_ab
             ):
-                group_m = _sm121_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0])
+                l2_bytes = getattr(get_device_properties(a.device), "L2_cache_size", 0)
+                group_m = _sm12x_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0], l2_bytes)
 
             cache_key = (
                 group_m,
