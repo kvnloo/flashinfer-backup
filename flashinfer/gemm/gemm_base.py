@@ -12216,7 +12216,6 @@ def _b12x_gemm_fp4_runner(
                 group_m = _sm12x_nvfp4_group_m(m, n, real_k, mma_tiler_mn[0], l2_bytes)
 
             cache_key = (
-                group_m,
                 sf_vec_size,
                 mma_tiler_mn,
                 cluster_shape_mn,
@@ -12226,6 +12225,7 @@ def _b12x_gemm_fp4_runner(
                 use_tma_store,
                 enable_pdl,
                 out_dtype,
+                group_m,
             )
 
             # ctor takes mma_k/tile_k/single_work_tile_per_cta before use_prefetch,
