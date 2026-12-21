@@ -419,18 +419,21 @@ def test_compilation_needs_no_gpu(tmp_path):
 
 def test_workers_run_without_a_gpu():
     """Workers see no GPU but build for the caller's target and cache directory."""
+    from cutlass.cutlass_dsl.cutlass import CuTeDSL, CuteExperimentalDSL
+
     from flashinfer.compilation_context import CompilationContext
     from flashinfer.gemm import gemm_bf16_cute_dsl_precompile as pre
+    from flashinfer.jit.cute_dsl_core import _WORKER_TARGET_ARCH_ENV, _get_compile_arch
 
     env = pre._worker_env(torch.cuda.current_device())
     assert env["CUDA_VISIBLE_DEVICES"] == ""
-    major, minor = torch.cuda.get_device_capability()
-    if "CUTE_DSL_ARCH" not in os.environ:
-        assert env["CUTE_DSL_ARCH"] == f"sm_{major}{minor}a"
     # The kernels compile with the experimental DSL, which reads its own
     # variable; without it a GPU-less worker probes the driver at length.
-    if "CUTE_EXPERIMENTAL_DSL_ARCH" not in os.environ:
-        assert env["CUTE_EXPERIMENTAL_DSL_ARCH"] == env["CUTE_DSL_ARCH"]
+    assert env[_WORKER_TARGET_ARCH_ENV].replace("_", "") == _get_compile_arch()
+    assert env["CUTE_DSL_ARCH"] == CuTeDSL._get_dsl().envar.arch
+    assert (
+        env["CUTE_EXPERIMENTAL_DSL_ARCH"] == CuteExperimentalDSL._get_dsl().envar.arch
+    )
     if "FLASHINFER_CUDA_ARCH_LIST" not in os.environ:
         archs = {tuple(a.split(".")) for a in env["FLASHINFER_CUDA_ARCH_LIST"].split()}
         assert archs == {

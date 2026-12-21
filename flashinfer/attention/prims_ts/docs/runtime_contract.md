@@ -360,10 +360,9 @@ uses FlashInfer's persistent CuTe DSL object cache
   target, or the installed DSL stack (CuTe DSL, TVM-FFI, PyTorch, Python ABI)
   invalidates the module directory.
 - **Location.** Objects and `meta.json` live under
-  `~/.cache/flashinfer/<flashinfer-version>/<cuda-archs>/cached_ops/prims_ts_<family>_<compile-arch>_cute_dsl/`,
+  `~/.cache/flashinfer/<flashinfer-version>/<cuda-archs>/cached_ops/prims_ts_<family>_<environment>_<compile-arch>_cute_dsl/`,
   where `<family>` is `context`, `decode`, `mla_decode`, `block_sparse` or
-  `vc_prepare`. For example, FlashInfer 0.7.2 on a GB300 stores decode kernels
-  in `~/.cache/flashinfer/0.7.2/103a/cached_ops/prims_ts_decode_sm103a_cute_dsl/`.
+  `vc_prepare` and `<environment>` fingerprints the compiler settings.
 - **Overrides.** `FLASHINFER_WORKSPACE_BASE=/path` moves the cache under
   `/path/.cache/flashinfer/`. `FLASHINFER_CUTE_DSL_DISABLE_CACHE=1` compiles
   in process without disk persistence.
