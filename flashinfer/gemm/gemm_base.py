@@ -12037,7 +12037,10 @@ _B12X_MM_FP4_KERNEL_CACHE: dict[tuple, tuple] = {}
 def _sm12x_nvfp4_group_m(m: int, n: int, k: int, tile_m: int, l2_bytes: int) -> int:
     # NVFP4 uses 8 data bytes and one scale byte per 16 elements.
     # Narrow outputs regressed with some 64-row prefetch tactics.
-    if n < 4096 or not 4096 <= k <= 28672 or l2_bytes <= 0:
+    if n < 4096 or not 4096 <= k <= 28672:
+        return 1
+    # The crossover and panel budget were measured only at these L2 sizes.
+    if l2_bytes not in (24 * 1024**2, 128 * 1024**2):
         return 1
     row_bytes = k * 9 // 16
     # On GB10 (24 MiB) grouping helps at 3/4 of L2. With 128 MiB of
@@ -12779,6 +12782,14 @@ def mm_fp4(
     When cute_dsl backend is used, both a and b should be quantized with 128x4 scale factor layout:
     nvfp4_quantize(..., do_shuffle=False) for NVFP4, or mxfp4_quantize(...) for MXFP4.
     The cutedsl_low_latency backend uses the same 128x4 scale factor layouts.
+
+    On SM120 and SM121 devices with 24 or 128 MiB of L2, b12x can group
+    output tiles for large NVFP4 prefills with BF16 output. Each worker
+    compiles and caches a kernel in memory on first use of each tactic and
+    group size. A short warmup can miss these variants and add compilation
+    latency to the first long request. To avoid this, warm each worker with
+    the tactics and long-prefill shapes expected in production.
+
     On SM8x every backend runs the SM8x dense GEMM, which sums each k128 in FP32. On SM86 and
     SM89, for an FP16 output of unshuffled NVFP4 operands with 128x4 scales, the autotuner may
     instead pick the candidate that sums each k128 in FP16, which loses products below FP16's

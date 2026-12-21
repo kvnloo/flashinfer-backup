@@ -516,8 +516,10 @@ def test_mm_fp4_b12x_sm12x_prefill_raster_cache(monkeypatch, tile_m):
     monkeypatch.setattr(gemm_base, "_B12X_MM_FP4_KERNEL_CACHE", cache)
     runner = gemm_base._b12x_gemm_fp4_runner(*cc, True, torch.bfloat16, True)
     n, k = 4096, 12288
-    # Exercise both orders even when 4K rows fit in the GPU's L2.
-    m = 24576 if cc == (12, 0) else 4096
+    # Only the two validated L2 capacities should compile a second variant.
+    l2_bytes = getattr(gemm_base.get_device_properties(device), "L2_cache_size", 0)
+    m = 4096 if l2_bytes == 24 * 1024**2 else 24576
+    expected_entries = 2 if l2_bytes in (24 * 1024**2, 128 * 1024**2) else 1
     _, _, a, sa, b, sb, alpha = _nvfp4_operands(m + 1, n, k)
     tactic = ((tile_m, 128), (1, 1), False, False, "sm120", None)
 
@@ -528,12 +530,12 @@ def test_mm_fp4_b12x_sm12x_prefill_raster_cache(monkeypatch, tile_m):
         assert torch.isfinite(out).all()
         return out
 
-    grouped = run(m)
+    aligned = run(m)
     tail = run(m + 1)
-    assert len(cache) == 2
-    assert torch.equal(grouped, tail[:m])
-    assert torch.equal(run(m), grouped)
-    assert len(cache) == 2
+    assert len(cache) == expected_entries
+    assert torch.equal(aligned, tail[:m])
+    assert torch.equal(run(m), aligned)
+    assert len(cache) == expected_entries
 
 
 def test_mm_fp4_b12x_short_k_multi_wave():

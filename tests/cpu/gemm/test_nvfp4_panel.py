@@ -15,7 +15,6 @@ def test_nvfp4_panel_size(tile_m):
 
     # A and its scales occupy 54 MiB. Keep the default on larger caches.
     assert rows(8192, 4096, 12288, 24) == 2048
-    assert rows(8192, 4096, 12288, 48) == 4096
     assert rows(8192, 4096, 12288, 128) == 0
     assert rows(12288, 4096, 16384, 128) == 0
     assert rows(16384, 4096, 12288, 128) == 0
@@ -29,6 +28,13 @@ def test_nvfp4_panel_size(tile_m):
     # A 4096-wide operand reaches 3/4 of 24 MiB at 8192 rows.
     assert rows(8192, 4096, 4096, 24) == 4096
     assert rows(4096, 4096, 4096, 24) == 0
-    assert rows(8192, 4096, 12288, 0) == 0
     assert rows(8192, 2048, 12288, 24) == 0
     assert rows(8191, 4096, 12288, 24) == 0
+
+
+@pytest.mark.parametrize("tile_m", [64, 128])
+@pytest.mark.parametrize("l2_mib", [0, 32, 48, 64, 96, 192])
+def test_nvfp4_panel_unvalidated_l2(tile_m, l2_mib):
+    # Even when packed A exceeds L2, keep the original order on untested GPUs.
+    for m in (8192, 16384, 32768):
+        assert _sm12x_nvfp4_group_m(m, 4096, 12288, tile_m, l2_mib * 1024**2) == 1
