@@ -33,7 +33,7 @@ from .trace.templates.sampling import (
     log_probs_trace,
     log_softmax_trace,
     min_p_sampling_trace,
-    sampling_from_logits_trace,
+    sampling_from_logits_trace_dispatch,
     sampling_from_probs_trace,
     softmax_trace_dispatch,
     top_k_mask_logits_trace,
@@ -245,6 +245,8 @@ def _blackwell_softmax_launches_with_pdl(device_index: int) -> bool:
 @functools.cache
 def get_sampling_module():
     module = gen_sampling_module().build_and_load()
+    # Older prebuilt modules only expose the token-only entry point.
+    sample_with_logprob = getattr(module, "sampling_from_logits_with_logprob", None)
 
     @register_custom_op("flashinfer::softmax", mutates_args=("workspace_buffer",))
     def softmax(
@@ -288,6 +290,11 @@ def get_sampling_module():
         offset: Optional[Union[int, torch.Tensor]] = None,
         return_logprob: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        if return_logprob and sample_with_logprob is None:
+            raise RuntimeError(
+                "return_logprob=True requires an updated FlashInfer sampling module. "
+                "Update or rebuild the native module."
+            )
         device = logits.device
         # TODO: support more data types in logits to avoid conversion
         # to float32
@@ -309,7 +316,7 @@ def get_sampling_module():
             _validate_and_convert_seed_offset(seed, offset, device, batch_size)
         )
 
-        module.sampling_from_logits(
+        args = (
             logits,
             samples,
             indices,
@@ -318,8 +325,11 @@ def get_sampling_module():
             seed_val,
             maybe_offset_arr,
             offset_val,
-            logprobs,
         )
+        if logprobs is None:
+            module.sampling_from_logits(*args)
+        else:
+            sample_with_logprob(*args, logprobs)
         return samples, logprobs
 
     @register_custom_op("flashinfer::sampling_from_logits", mutates_args=())
@@ -1370,7 +1380,7 @@ def log_softmax(
     )
 
 
-@flashinfer_api(trace=sampling_from_logits_trace)
+@flashinfer_api(trace=sampling_from_logits_trace_dispatch)
 def sampling_from_logits(
     logits: torch.Tensor,
     indices: Optional[torch.Tensor] = None,
