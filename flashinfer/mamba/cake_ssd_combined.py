@@ -31,6 +31,7 @@ import torch
 from filelock import FileLock
 
 from ..jit import env as jit_env
+from ..jit.cpp_ext import is_windows
 from ..jit.inline_cubin import load_inline_with_cubin
 
 _CHUNK_SIZE = 128
@@ -3373,6 +3374,17 @@ def _load_generated_program(name: str, arch: str):
         digest.update("\0".join(kernel.compile_flags).encode())
         device_sources.append((kernel, source_path))
 
+    host_optimization = "-O3"
+    if (
+        not is_windows
+        and arch == "sm_103a"
+        and name in ("chunkpar_f32_varlen", "chunkpar_f32_varlen_slots")
+    ):
+        # GCC spends minutes optimizing these wrappers. Key the -O1 shims
+        # separately so older checkouts cannot replace them with -O3 builds.
+        host_optimization = "-O1"
+        digest.update(f"\0host-optimization={host_optimization}".encode())
+
     key = digest.hexdigest()[:16]
     module_name = f"cake_mamba_ssd_{name}_{arch}_{key}"
     build_dir = jit_env.FLASHINFER_JIT_DIR / module_name
@@ -3412,7 +3424,10 @@ def _load_generated_program(name: str, arch: str):
             cpp_sources=host_source,
             embed_cubin=cubins,
             extra_include_paths=[str(nvcc.parent.parent / "include")],
-            extra_cflags=["-O3", "-DTVM_FFI_CUBIN_LAUNCHER_USE_DRIVER_API=1"],
+            extra_cflags=[
+                host_optimization,
+                "-DTVM_FFI_CUBIN_LAUNCHER_USE_DRIVER_API=1",
+            ],
             extra_ldflags=["-lcuda"],
             build_directory=str(build_dir),
         )
