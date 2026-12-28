@@ -193,7 +193,7 @@ def _gemm_alpha_beta_kernel(
             )
 
 
-def _gemm_alpha_beta_autotune_configs(device=None):
+def _gemm_alpha_beta_autotune_configs(device, *, input_dtype, has_beta):
     """
     Iterator of autotune configurations for gemm_alpha_beta kernel.
     Returns configurations optimized for different GPU architectures.
@@ -203,6 +203,11 @@ def _gemm_alpha_beta_autotune_configs(device=None):
     if gpu_capability[0] >= 10:
         # EPILOGUE_SUBTILE=1 only validated on SM100; disable on SM12x to avoid correctness issues
         subtile_options = [0, 1] if gpu_capability == (10, 0) else [0]
+        # With BF16 inputs and nonzero beta on SM103, occupancy 4 hit a sticky
+        # launch error. Skip occupancy 8 for the same tile as a precaution.
+        limit_large_tile = (
+            gpu_capability == (10, 3) and input_dtype == torch.bfloat16 and has_beta
+        )
         for BM, BN, nc in [
             (64, 64, 1),
             (64, 128, 1),
@@ -213,8 +218,13 @@ def _gemm_alpha_beta_autotune_configs(device=None):
             (256, 128, 2),
             (256, 256, 2),
         ]:
+            occupancies = (
+                [1, 2]
+                if limit_large_tile and (BM, BN, nc) == (256, 256, 2)
+                else [1, 2, 4, 8]
+            )
             for BK in [64]:
-                for occupancy in [1, 2, 4, 8]:
+                for occupancy in occupancies:
                     for subtile in subtile_options:
                         yield SimpleNamespace(
                             BLOCK_M=BM,
@@ -496,7 +506,11 @@ def gemm_alpha_beta(
         cached = _gemm_alpha_beta_tune_cache.get(cache_key)
         if cached is None:
             result = exhaustive_search(
-                list(_gemm_alpha_beta_autotune_configs(a.device)),
+                list(
+                    _gemm_alpha_beta_autotune_configs(
+                        a.device, input_dtype=a.dtype, has_beta=bool(has_beta_int)
+                    )
+                ),
                 stream,
                 grid_fn,
                 _gemm_alpha_beta_kernel,
