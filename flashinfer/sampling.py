@@ -58,25 +58,17 @@ from .utils import (
 
 _rng_state_lock = Lock()
 
-# Split-vocab Gumbel-Max reduction thresholds (kept aligned with SamplingFromLogits in sampling.cuh).
-_SPLIT_VOCAB_MAX_BATCH = 64
+# Upper-bound workspace sizing for split-vocab Gumbel-Max reduction;
+# SamplingFromLogits in sampling.cuh decides whether to take the split path.
+_SPLIT_VOCAB_MAX_BATCH = 48
 _SPLIT_VOCAB_MAX_SPLITS = 32
-_SPLIT_VOCAB_TARGET_CTAS = 128
-_SPLIT_VOCAB_MIN_VOCAB = 32768
 _SPLIT_VOCAB_CANDIDATE_BYTES = 8
 
 
-def _split_vocab_workspace_bytes(batch_size: int, vocab_size: int) -> int:
-    if not (
-        0 < batch_size <= _SPLIT_VOCAB_MAX_BATCH
-        and vocab_size >= _SPLIT_VOCAB_MIN_VOCAB
-    ):
+def _split_vocab_workspace_bytes(batch_size: int) -> int:
+    if not (0 < batch_size <= _SPLIT_VOCAB_MAX_BATCH):
         return 0
-    splits = min(
-        _SPLIT_VOCAB_MAX_SPLITS,
-        (_SPLIT_VOCAB_TARGET_CTAS + batch_size - 1) // batch_size,
-    )
-    return batch_size * splits * _SPLIT_VOCAB_CANDIDATE_BYTES
+    return batch_size * _SPLIT_VOCAB_MAX_SPLITS * _SPLIT_VOCAB_CANDIDATE_BYTES
 
 
 def get_seed_and_offset(
@@ -327,8 +319,8 @@ def get_sampling_module():
         maybe_seed_arr, seed_val, maybe_offset_arr, offset_val = (
             _validate_and_convert_seed_offset(seed, offset, device, batch_size)
         )
-        # Scratch for split-vocab Gumbel-Max reduction on small batches (<= 1.5 KiB).
-        workspace_bytes = _split_vocab_workspace_bytes(batch_size, logits.size(1))
+        # Scratch for split-vocab Gumbel-Max reduction on small batches (<= 12 KiB).
+        workspace_bytes = _split_vocab_workspace_bytes(batch_size)
         workspace = (
             torch.empty(workspace_bytes, dtype=torch.uint8, device=device)
             if workspace_bytes > 0

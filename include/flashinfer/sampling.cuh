@@ -1966,8 +1966,9 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
         sizeof(typename BlockReduce<Candidate, BLOCK_THREADS, REDUCE_ALGO>::TempStorage);
 
     DISPATCH_ALIGNED_VEC_SIZE(vec_size, VEC_SIZE, {
-      constexpr uint32_t kMaxSplitBatch = 64;
+      constexpr uint32_t kMaxSplitBatch = 48;
       constexpr uint32_t kMinSplitTiles = 16;
+      constexpr uint32_t kMinSplits = 3;
       constexpr uint32_t kMaxSplits = 32;
       constexpr uint32_t kTargetTotalCtas = 128;
       static_assert(kMaxSplits <= 32, "SamplingFromLogitsReduceKernel reduces a single warp");
@@ -1980,12 +1981,12 @@ cudaError_t SamplingFromLogits(T* logits, IdType* output, IdType* indices, uint3
            num_tiles >= kMinSplitTiles)
               ? std::min(std::min(num_tiles, kMaxSplits), ceil_div(kTargetTotalCtas, batch_size))
               : 1;
-      uint32_t tiles_per_split = target_splits > 1 ? ceil_div(num_tiles, target_splits) : 0;
-      uint32_t num_splits = target_splits > 1 ? ceil_div(num_tiles, tiles_per_split) : 1;
+      uint32_t tiles_per_split = target_splits >= kMinSplits ? ceil_div(num_tiles, target_splits) : 0;
+      uint32_t num_splits = target_splits >= kMinSplits ? ceil_div(num_tiles, tiles_per_split) : 1;
       const size_t required_bytes =
           static_cast<size_t>(batch_size) * num_splits * sizeof(Candidate);
 
-      if (num_splits > 1 && workspace_size_bytes >= required_bytes) {
+      if (num_splits >= kMinSplits && workspace_size_bytes >= required_bytes) {
         auto* partials = static_cast<Candidate*>(workspace_buffer);
         dim3 split_nblks(batch_size, num_splits);
         dim3 split_nthrs(BLOCK_THREADS);

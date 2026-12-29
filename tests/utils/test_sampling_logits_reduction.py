@@ -101,9 +101,16 @@ def test_logits_sampling_all_masked_row(vocab_size, expected, deterministic):
     assert samples.tolist() == [expected] * 4
 
 
+@pytest.mark.parametrize(
+    ("vocab_size", "tokens"),
+    [
+        (8193, [8192, 4096, 1023, 0]),
+        (65536, [65535, 32768, 16384, 0]),
+    ],
+)
 @pytest.mark.parametrize("deterministic", [False, True])
-def test_logits_sampling_graph_replay_updates_input(deterministic):
-    logits = torch.full((4, 8193), -torch.inf, device="cuda")
+def test_logits_sampling_graph_replay_updates_input(vocab_size, tokens, deterministic):
+    logits = torch.full((4, vocab_size), -torch.inf, device="cuda")
     logits[:, 0] = 0.0
 
     def sample():
@@ -115,7 +122,7 @@ def test_logits_sampling_graph_replay_updates_input(deterministic):
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         output = sample()
-    for token in [8192, 4096, 1023, 0]:
+    for token in tokens:
         logits.fill_(-torch.inf)
         logits[:, token] = 0.0
         graph.replay()
@@ -125,7 +132,7 @@ def test_logits_sampling_graph_replay_updates_input(deterministic):
 
 
 @pytest.mark.parametrize("vocab_size", [65536, 151936])
-@pytest.mark.parametrize("batch_size", [1, 4, 16, 64])
+@pytest.mark.parametrize("batch_size", [1, 4, 16, 48])
 @pytest.mark.parametrize("use_indices", [False, True])
 def test_logits_sampling_split_vocab_matches_single_cta(
     batch_size, vocab_size, use_indices
@@ -145,8 +152,9 @@ def test_logits_sampling_split_vocab_matches_single_cta(
     )
     ref = torch.empty(batch_size, dtype=torch.int32, device="cuda")
     opt = torch.empty(batch_size, dtype=torch.int32, device="cuda")
-    workspace = torch.empty(
-        _split_vocab_workspace_bytes(batch_size, vocab_size),
+    workspace = torch.full(
+        (_split_vocab_workspace_bytes(batch_size),),
+        0xA5,
         dtype=torch.uint8,
         device="cuda",
     )
@@ -154,4 +162,5 @@ def test_logits_sampling_split_vocab_matches_single_cta(
     module.sampling_from_logits(
         logits, opt, indices, True, None, 12345, None, 17, workspace
     )
+    assert (workspace != 0xA5).any(), "split-vocab path did not write to workspace"
     assert torch.equal(opt, ref)
